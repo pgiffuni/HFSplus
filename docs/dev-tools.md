@@ -171,6 +171,31 @@ all. Empirically:
 Because it cannot read HFS+ at all, hfsutils is useless as an HFS+ differential
 reference. It is also GPL-2.0. **Excluded from this project.**
 
+## `pjdfstest` — POSIX filesystem test suite
+
+`pjdfstest` is a Rust POSIX filesystem test suite (BSD-2-Clause, packaged on
+FreeBSD as `filesystems/pjdfstest`). It exercises filesystem behaviour through
+the normal POSIX interface, so it runs against a mounted `hfsplus-fuse` image
+rather than against the library API.
+
+`tools/run-pjdfstest.sh` creates a fresh 256 MiB journaled HFS+ image with
+`hnewfs`, mounts it with `hfsplus-fuse`, runs `pjdfstest` inside the mountpoint,
+then unmounts and removes the temporary image and mountpoint. It requires
+`pjdfstest`, a built `hnewfs`/`hfsplus-fuse`, and a working FUSE setup.
+
+```sh
+cargo build --bin hnewfs -p hfsplus -p hfsplus-fuse
+sh tools/run-pjdfstest.sh
+```
+
+`tests/pjdfstest.toml` configures the run for HFS+ semantics: `naptime = 1`
+matches HFS+'s one-second timestamp granularity, and `allow_remount = false`
+because the harness does not remount the image. HFS+ is not a POSIX-native
+filesystem (case-insensitive by default, no POSIX ownership model on disk in the
+same way as UFS/ZFS, 1-second timestamps), so failures are expected and the CI
+task is informational (`continue-on-error`) until the adapter's POSIX mapping is
+tightened.
+
 ## This project's own tools
 
 Both read only. Neither opens an image for writing anywhere in its code, so

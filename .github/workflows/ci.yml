@@ -75,3 +75,11 @@ jobs:
           . $HOME/.cargo/env
           rustup component add rustfmt
           cargo fmt -- --check --color=never
+      - name: pjdfstest
+        if: matrix.rust_version == 'nightly'
+        continue-on-error: true
+        shell: freebsd {0}
+        run: |
+          . $HOME/.cargo/env
+          pkg install -y pjdfstest
+          sh tools/run-pjdfstest.sh

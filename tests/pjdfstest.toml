@@ -1,0 +1,14 @@
+# Configuration for running pjdfstest against an hfsplus-fuse mount.
+#
+# HFS+ is case-insensitive by default and stores timestamps with 1-second
+# granularity, so the suite is expected to report mismatches for POSIX
+# semantics that HFS+ does not provide.
+
+[features]
+posix_fallocate = {}
+
+[settings]
+# HFS+ stores timestamps with 1-second granularity.
+naptime = 1
+# Remounting the image under test is not supported by this harness.
+allow_remount = false

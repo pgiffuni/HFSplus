@@ -1,0 +1,131 @@
+#!/bin/sh
+# Run pjdfstest against an hfsplus-fuse-mounted image.
+#
+# Usage:
+#   tools/run-pjdfstest.sh [--image PATH] [--mountpoint PATH] [--config PATH]
+#                          [--hnewfs PATH] [--fuse PATH] [--pjdfstest PATH]
+#                          [--] [pjdfstest args...]
+#
+# Creates a fresh HFS+ image, mounts it with hfsplus-fuse, runs pjdfstest
+# inside the mountpoint, then unmounts and removes temporary artifacts.
+# Exit status is pjdfstest's exit status (or non-zero on setup failure).
+
+set -eu
+
+IMAGE=""
+MOUNTPOINT=""
+CONFIG=""
+HNEWFS=""
+FUSE_BIN=""
+PJDFSTEST=""
+
+usage() {
+	echo "usage: $0 [--image PATH] [--mountpoint PATH] [--config PATH]" >&2
+	echo "          [--hnewfs PATH] [--fuse PATH] [--pjdfstest PATH] [--] [pjdfstest args...]" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--image) IMAGE="$2"; shift 2 ;;
+		--mountpoint) MOUNTPOINT="$2"; shift 2 ;;
+		--config) CONFIG="$2"; shift 2 ;;
+		--hnewfs) HNEWFS="$2"; shift 2 ;;
+		--fuse) FUSE_BIN="$2"; shift 2 ;;
+		--pjdfstest) PJDFSTEST="$2"; shift 2 ;;
+		-h|--help) usage ;;
+		--) shift; break ;;
+		*) break ;;
+	esac
+done
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+
+: "${HNEWFS:=$REPO_ROOT/target/debug/hnewfs}"
+: "${FUSE_BIN:=$REPO_ROOT/target/debug/hfsplus-fuse}"
+: "${PJDFSTEST:=pjdfstest}"
+: "${CONFIG:=$REPO_ROOT/tests/pjdfstest.toml}"
+
+TMPDIR=${TMPDIR:-/tmp}
+if [ -z "$IMAGE" ]; then
+	IMAGE="$TMPDIR/hfsplus-pjdfstest.img"
+fi
+if [ -z "$MOUNTPOINT" ]; then
+	MOUNTPOINT="$TMPDIR/hfsplus-pjdfstest-mnt"
+fi
+
+cleanup() {
+	status=$?
+	# Unmount if mounted.
+	if mount | grep -F "on $MOUNTPOINT " >/dev/null 2>&1; then
+		if command -v fusermount >/dev/null 2>&1; then
+			fusermount -u "$MOUNTPOINT" >/dev/null 2>&1 || true
+		fi
+		umount "$MOUNTPOINT" >/dev/null 2>&1 || true
+	fi
+	if [ -n "${FUSE_PID:-}" ]; then
+		kill "$FUSE_PID" >/dev/null 2>&1 || true
+		wait "$FUSE_PID" >/dev/null 2>&1 || true
+	fi
+	if mount | grep -F "on $MOUNTPOINT " >/dev/null 2>&1; then
+		umount -f "$MOUNTPOINT" >/dev/null 2>&1 || true
+	fi
+	rmdir "$MOUNTPOINT" >/dev/null 2>&1 || true
+	rm -f "$IMAGE"
+	exit "$status"
+}
+trap cleanup EXIT INT TERM
+
+if [ ! -x "$HNEWFS" ]; then
+	echo "hnewfs not found or not executable: $HNEWFS" >&2
+	exit 1
+fi
+if [ ! -x "$FUSE_BIN" ]; then
+	echo "hfsplus-fuse not found or not executable: $FUSE_BIN" >&2
+	exit 1
+fi
+if ! command -v "$PJDFSTEST" >/dev/null 2>&1; then
+	echo "pjdfstest not found: $PJDFSTEST" >&2
+	exit 1
+fi
+
+rm -f "$IMAGE"
+mkdir -p "$MOUNTPOINT"
+
+# 256 MiB gives pjdfstest room for file creation/chmod/chown/link tests.
+truncate -s 256M "$IMAGE"
+"$HNEWFS" -v PJDTest -J -b 4096 "$IMAGE" >/dev/null
+
+"$FUSE_BIN" "$IMAGE" "$MOUNTPOINT" &
+FUSE_PID=$!
+
+# Wait for the mount to become visible.
+i=0
+while [ "$i" -lt 100 ]; do
+	if mount | grep -F "on $MOUNTPOINT " >/dev/null 2>&1; then
+		break
+	fi
+	if ! kill -0 "$FUSE_PID" >/dev/null 2>&1; then
+		echo "hfsplus-fuse exited before mounting" >&2
+		wait "$FUSE_PID" || true
+		exit 1
+	fi
+	sleep 0.2
+	i=$((i + 1))
+done
+
+if ! mount | grep -F "on $MOUNTPOINT " >/dev/null 2>&1; then
+	echo "mount did not become ready: $MOUNTPOINT" >&2
+	exit 1
+fi
+
+set +e
+(
+	cd "$MOUNTPOINT"
+	"$PJDFSTEST" -c "$CONFIG" -p "$MOUNTPOINT" "$@"
+)
+RESULT=$?
+set -e
+
+exit "$RESULT"
