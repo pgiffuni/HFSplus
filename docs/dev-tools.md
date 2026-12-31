@@ -179,8 +179,9 @@ the normal POSIX interface, so it runs against a mounted `hfsplus-fuse` image
 rather than against the library API.
 
 `tools/run-pjdfstest.sh` creates a fresh 256 MiB journaled HFS+ image with
-`hnewfs`, mounts it with `hfsplus-fuse`, runs `pjdfstest` inside the mountpoint,
-then unmounts and removes the temporary image and mountpoint. It requires
+`hnewfs` in a unique temporary workspace, mounts it with `hfsplus-fuse`, runs
+`pjdfstest` inside the mountpoint, then unmounts and removes the temporary image
+and mountpoint. It requires
 `pjdfstest`, a built `hnewfs`/`hfsplus-fuse`, and a working FUSE setup.
 
 ```sh
