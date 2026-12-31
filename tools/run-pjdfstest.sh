@@ -16,6 +16,7 @@ CONFIG=""
 HNEWFS=""
 FUSE_BIN=""
 PJDFSTEST=""
+TMP_WORKDIR=""
 
 usage() {
 	echo "usage: $0 [--image PATH] [--mountpoint PATH] [--config PATH]" >&2
@@ -45,14 +46,6 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 : "${PJDFSTEST:=pjdfstest}"
 : "${CONFIG:=$REPO_ROOT/tests/pjdfstest.toml}"
 
-TMPDIR=${TMPDIR:-/tmp}
-if [ -z "$IMAGE" ]; then
-	IMAGE="$TMPDIR/hfsplus-pjdfstest.img"
-fi
-if [ -z "$MOUNTPOINT" ]; then
-	MOUNTPOINT="$TMPDIR/hfsplus-pjdfstest-mnt"
-fi
-
 cleanup() {
 	status=$?
 	# Unmount if mounted.
@@ -71,9 +64,26 @@ cleanup() {
 	fi
 	rmdir "$MOUNTPOINT" >/dev/null 2>&1 || true
 	rm -f "$IMAGE"
+	if [ -n "$TMP_WORKDIR" ]; then
+		rmdir "$TMP_WORKDIR" >/dev/null 2>&1 || true
+	fi
 	exit "$status"
 }
 trap cleanup EXIT INT TERM
+
+if [ -z "$IMAGE" ] || [ -z "$MOUNTPOINT" ]; then
+	TMPDIR=${TMPDIR:-/tmp}
+	TMP_WORKDIR=$(mktemp -d "$TMPDIR/hfsplus-pjdfstest.XXXXXX") || {
+		echo "cannot create temporary workspace under: $TMPDIR" >&2
+		exit 1
+	}
+	if [ -z "$IMAGE" ]; then
+		IMAGE="$TMP_WORKDIR/image"
+	fi
+	if [ -z "$MOUNTPOINT" ]; then
+		MOUNTPOINT="$TMP_WORKDIR/mnt"
+	fi
+fi
 
 if [ ! -x "$HNEWFS" ]; then
 	echo "hnewfs not found or not executable: $HNEWFS" >&2
