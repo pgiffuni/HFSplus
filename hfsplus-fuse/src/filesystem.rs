@@ -1067,7 +1067,7 @@ impl Filesystem for HfsPlusFilesystem {
         if name_str == hfsplus::attributes::names::DECOMPRESSION_NAME
             || name_str == hfsplus::attributes::names::CONTENT_PROTECTION_NAME
         {
-            reply.error(Errno::ENODATA);
+            reply.error(Errno::NO_XATTR);
             return;
         }
 
@@ -1083,7 +1083,7 @@ impl Filesystem for HfsPlusFilesystem {
                             reply.error(Errno::ERANGE);
                         }
                     }
-                    Ok(None) => reply.error(Errno::ENODATA),
+                    Ok(None) => reply.error(Errno::NO_XATTR),
                     Err(e) => reply.error(fuse_errno(&e)),
                 },
                 Ok(None) => reply.error(Errno::ENOENT),

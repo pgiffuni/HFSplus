@@ -10,8 +10,6 @@
 # inside the mountpoint, then unmounts and removes temporary artifacts.
 # Exit status is pjdfstest's exit status (or non-zero on setup failure).
 
-set -eu
-
 IMAGE=""
 MOUNTPOINT=""
 CONFIG=""
@@ -91,19 +89,30 @@ if ! command -v "$PJDFSTEST" >/dev/null 2>&1; then
 fi
 
 rm -f "$IMAGE"
-mkdir -p "$MOUNTPOINT"
+mkdir -p "$MOUNTPOINT" || {
+	echo "cannot create mountpoint: $MOUNTPOINT" >&2
+	exit 1
+}
 
 # 256 MiB gives pjdfstest room for file creation/chmod/chown/link tests.
-truncate -s 256M "$IMAGE"
-"$HNEWFS" -v PJDTest -J -b 4096 "$IMAGE" >/dev/null
+truncate -s 256M "$IMAGE" || {
+	echo "truncate failed: $IMAGE" >&2
+	exit 1
+}
+"$HNEWFS" -v PJDTest -J -b 4096 "$IMAGE" >/dev/null || {
+	echo "hnewfs failed: $IMAGE" >&2
+	exit 1
+}
 
 "$FUSE_BIN" "$IMAGE" "$MOUNTPOINT" &
 FUSE_PID=$!
 
 # Wait for the mount to become visible.
 i=0
+mounted=0
 while [ "$i" -lt 100 ]; do
 	if mount | grep -F "on $MOUNTPOINT " >/dev/null 2>&1; then
+		mounted=1
 		break
 	fi
 	if ! kill -0 "$FUSE_PID" >/dev/null 2>&1; then
@@ -111,21 +120,32 @@ while [ "$i" -lt 100 ]; do
 		wait "$FUSE_PID" || true
 		exit 1
 	fi
-	sleep 0.2
+	sleep 1
 	i=$((i + 1))
 done
 
-if ! mount | grep -F "on $MOUNTPOINT " >/dev/null 2>&1; then
+if [ "$mounted" -eq 0 ]; then
 	echo "mount did not become ready: $MOUNTPOINT" >&2
 	exit 1
 fi
 
-set +e
+# Re-ensure mountpoint exists (cleanup trap may have removed it on early
+# failure; the directory lives in /tmp so recreating is harmless).
+mkdir -p "$MOUNTPOINT" 2>/dev/null || true
+
 (
-	cd "$MOUNTPOINT"
+	if [ ! -d "$MOUNTPOINT" ]; then
+		mkdir -p "$MOUNTPOINT" 2>/dev/null || {
+			echo "cannot create mountpoint: $MOUNTPOINT" >&2
+			exit 1
+		}
+	fi
+	cd "$MOUNTPOINT" || {
+		echo "cannot cd to mountpoint: $MOUNTPOINT" >&2
+		exit 1
+	}
 	"$PJDFSTEST" -c "$CONFIG" -p "$MOUNTPOINT" "$@"
 )
 RESULT=$?
-set -e
 
 exit "$RESULT"

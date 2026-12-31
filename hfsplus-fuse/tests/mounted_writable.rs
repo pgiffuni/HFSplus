@@ -523,6 +523,7 @@ fn bmap_returns_physical_block() {
     });
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn fallocate_punch_hole() {
     use std::os::unix::fs::FileExt;
