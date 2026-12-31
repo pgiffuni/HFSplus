@@ -118,8 +118,7 @@ fn without_replay_the_filesystem_is_sound_but_stale() {
     // The rest of the volume is perfectly readable, which is the point: a stale
     // filesystem is not a broken one.
     assert!(
-        names.contains(&".journal".to_string())
-            && names.contains(&".journal_info_block".to_string()),
+        names.iter().any(|n| n == ".journal") && names.iter().any(|n| n == ".journal_info_block"),
         "the existing entries must still be listed, got {names:?}"
     );
     let units: Vec<u16> = TORN_NAME.encode_utf16().collect();
@@ -387,8 +386,8 @@ fn recovery_needs_the_journal_and_nothing_else() {
         stale, replayed,
         "the replayed and unreplayed listings must differ, or nothing was recovered"
     );
-    assert!(!stale.contains(&TORN_NAME.to_string()));
-    assert!(replayed.contains(&TORN_NAME.to_string()));
+    assert!(!stale.iter().any(|n| n == TORN_NAME));
+    assert!(replayed.iter().any(|n| n == TORN_NAME));
 }
 
 #[test]

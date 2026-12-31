@@ -250,11 +250,11 @@ fn a_fresh_volume_contains_no_user_files() {
 
             if vh.is_journaled() {
                 assert!(
-                    names.contains(&".journal".to_string()),
+                    names.iter().any(|n| n == ".journal"),
                     "{name}: a journaled volume must contain .journal, saw {names:?}"
                 );
                 assert!(
-                    names.contains(&".journal_info_block".to_string()),
+                    names.iter().any(|n| n == ".journal_info_block"),
                     "{name}: a journaled volume must contain .journal_info_block, saw {names:?}"
                 );
                 // Exactly those two, and nothing a user created.
