@@ -71,18 +71,19 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-if [ -z "$IMAGE" ] || [ -z "$MOUNTPOINT" ]; then
-	TMPDIR=${TMPDIR:-/tmp}
+TMPDIR=${TMPDIR:-/tmp}
+if [ -z "$IMAGE" ]; then
 	TMP_WORKDIR=$(mktemp -d "$TMPDIR/hfsplus-pjdfstest.XXXXXX") || {
 		echo "cannot create temporary workspace under: $TMPDIR" >&2
 		exit 1
 	}
-	if [ -z "$IMAGE" ]; then
-		IMAGE="$TMP_WORKDIR/image"
-	fi
-	if [ -z "$MOUNTPOINT" ]; then
-		MOUNTPOINT="$TMP_WORKDIR/mnt"
-	fi
+	IMAGE="$TMP_WORKDIR/image"
+fi
+if [ -z "$MOUNTPOINT" ]; then
+	MOUNTPOINT=$(mktemp -d "$TMPDIR/hfsplus-pjdfstest-mnt.XXXXXX") || {
+		echo "cannot create temporary mountpoint under: $TMPDIR" >&2
+		exit 1
+	}
 fi
 
 if [ ! -x "$HNEWFS" ]; then
@@ -99,10 +100,12 @@ if ! command -v "$PJDFSTEST" >/dev/null 2>&1; then
 fi
 
 rm -f "$IMAGE"
-mkdir -p "$MOUNTPOINT" || {
-	echo "cannot create mountpoint: $MOUNTPOINT" >&2
-	exit 1
-}
+if [ ! -d "$MOUNTPOINT" ]; then
+	mkdir -p "$MOUNTPOINT" || {
+		echo "cannot create mountpoint: $MOUNTPOINT" >&2
+		exit 1
+	}
+fi
 
 # 256 MiB gives pjdfstest room for file creation/chmod/chown/link tests.
 truncate -s 256M "$IMAGE" || {
