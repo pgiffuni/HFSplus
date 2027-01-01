@@ -1492,16 +1492,22 @@ impl Filesystem for HfsPlusFilesystem {
 
         drop(holder);
 
-        // Perform read-modify-write on the destination: read existing content,
-        // splice in the new data, write back.
-        let written = match self.read_modify_write_n(cnid_out.0, offset_out, &data) {
-            Ok(n) => n,
-            Err(e) => {
-                reply.error(fuse_errno(&e));
-                return;
-            }
-        };
+        // A source offset at or past EOF copies nothing and must not grow the
+        // destination.
+        if data.is_empty() {
+            reply.copied(0);
+            return;
+        }
 
-        reply.copied(written as u64);
+        // Perform read-modify-write on the destination: read existing content,
+        // splice in the new data, write back. The result is the destination's
+        // new length, but the reply is the number of bytes copied; the kernel
+        // fails the call with `EIO` if that exceeds what it asked for.
+        if let Err(e) = self.read_modify_write_n(cnid_out.0, offset_out, &data) {
+            reply.error(fuse_errno(&e));
+            return;
+        }
+
+        reply.copied(data.len() as u64);
     }
 }

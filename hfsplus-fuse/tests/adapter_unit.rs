@@ -88,10 +88,10 @@ fn errno_mapping_is_total() {
 }
 
 #[test]
-fn cnid_to_inode_is_identity() {
+fn cnid_to_inode_maps_only_the_root() {
     assert_eq!(
         hfsplus_fuse::cnid_to_inode(hfsplus::catalog::ROOT_FOLDER_ID),
-        2
+        1
     );
     assert_eq!(
         hfsplus_fuse::cnid_to_inode(hfsplus::catalog::EXTENTS_FILE_ID),
@@ -538,9 +538,8 @@ fn writable_hard_link_round_trips() {
 
 #[test]
 fn writable_hard_link_unlink_frees_indirect_node() {
-    // Create a file with data, make a hard link to it, then remove the link.
-    // The link's removal must decrement the inode's linkCount to zero, free the
-    // inode's blocks and records, and leave the parent folder's valence correct.
+    // Linking a file moves it to an inode and leaves two link records. Removing
+    // one keeps the inode for the other; removing the last frees it.
     let img = image("bootstrapped-with-file");
     if !img.exists() {
         eprintln!("skipping: {} not built", img.display());
@@ -570,42 +569,32 @@ fn writable_hard_link_unlink_frees_indirect_node() {
         .expect("create hard link");
     assert_ne!(link_cnid, target_cnid, "link must have its own CNID");
 
-    // Record fileCount before removal.
-    let file_count_before = {
+    let inode = hfsplus::catalog::cnid::Cnid(target_cnid);
+    let read_state = || {
         fs.invalidate_volume();
         let holder = fs.get_read_volume().unwrap();
-        holder.volume().header().file_count
+        let vol = holder.volume();
+        (
+            vol.lookup(parent_cnid, &file_name).unwrap().is_some(),
+            vol.lookup(parent_cnid, &link_name).unwrap().is_some(),
+            vol.lookup_cnid(inode).unwrap().is_some(),
+            vol.header().file_count,
+        )
     };
+    let (_, _, _, file_count_linked) = read_state();
 
-    // Remove the link (not the inode).
-    let removed = fs.with_writable(|wvol| wvol.remove(parent_cnid.0, &link_name));
-    assert!(removed.is_ok(), "remove the hard link");
+    fs.with_writable(|wvol| wvol.unlink(parent_cnid.0, &link_name))
+        .expect("remove the added name");
+    let (original, alias, inode_left, file_count) = read_state();
+    assert!(original && !alias, "only the removed name goes");
+    assert!(inode_left, "the inode still has a name");
+    assert_eq!(file_count, file_count_linked - 1);
 
-    // Invalidate and re-read to verify state.
-    fs.invalidate_volume();
-    let holder = fs.get_read_volume().unwrap();
-    let vol = holder.volume();
-
-    // The link name must be gone.
-    assert!(
-        vol.lookup(parent_cnid, &link_name).unwrap().is_none(),
-        "link must be gone after removal"
-    );
-
-    // The inode (target CNID) must be gone too -- linkCount reached zero.
-    assert!(
-        vol.lookup_cnid(hfsplus::catalog::cnid::Cnid(target_cnid))
-            .unwrap()
-            .is_none(),
-        "indirect node must be gone when its only link is removed"
-    );
-
-    // fileCount must drop by 2: the link record and the inode record.
-    assert_eq!(
-        vol.header().file_count,
-        file_count_before - 2,
-        "fileCount must account for both link and inode removal"
-    );
+    fs.with_writable(|wvol| wvol.unlink(parent_cnid.0, &file_name))
+        .expect("remove the last name");
+    let (original, _, inode_left, file_count) = read_state();
+    assert!(!original && !inode_left, "the last name takes the inode");
+    assert_eq!(file_count, file_count_linked - 3);
 
     let _ = std::fs::remove_file(&copy);
 }

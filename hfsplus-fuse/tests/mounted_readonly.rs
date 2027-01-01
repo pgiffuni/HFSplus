@@ -10,6 +10,7 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Workspace root, for locating test images.
 fn workspace_root() -> PathBuf {
@@ -35,19 +36,35 @@ fn fusermount_available() -> bool {
     Command::new("fusermount").arg("-V").output().is_ok()
 }
 
-/// Build and return a unique mountpoint path for this test.
-fn mountpoint(test_name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hfsplus-fuse-test-{test_name}"));
+/// Build a mountpoint no other test uses; several mount the same image.
+fn mountpoint(image_name: &str) -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "hfsplus-fuse-test-{image_name}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::create_dir_all(&dir).expect("create mountpoint");
     dir
 }
 
+/// Whether something is mounted on `mountpoint`.
+fn is_mounted(mountpoint: &std::path::Path) -> bool {
+    let mp = mountpoint.display().to_string();
+    std::fs::read_to_string("/proc/self/mounts")
+        .map(|s| s.lines().any(|l| l.split(' ').nth(1) == Some(mp.as_str())))
+        .unwrap_or(false)
+}
+
 fn unmount(mountpoint: &std::path::Path) {
     let _ = Command::new("fusermount")
-        .arg("-u")
+        // Lazy, so that a momentarily busy mount is not left behind for the
+        // next run to trip over.
+        .args(["-u", "-z"])
         .arg(mountpoint)
         .status();
-    let _ = std::fs::remove_dir_all(mountpoint);
+    // Never recursive: this must not reach into a filesystem still mounted.
+    let _ = std::fs::remove_dir(mountpoint);
 }
 
 /// Mount an image read-only and run `check_fn` against it.
@@ -80,7 +97,8 @@ where
     // Wait for the mount to become visible.
     let mut mounted = false;
     for _ in 0..50 {
-        if std::fs::read_dir(&mp).is_ok() {
+        // The empty directory is readable before the mount is there.
+        if is_mounted(&mp) {
             mounted = true;
             break;
         }
@@ -105,7 +123,8 @@ where
 
 #[test]
 fn can_ls_root() {
-    with_mount("basic-hfsplus", |mp| {
+    // `basic-hfsplus` is empty, so use the image that has a file.
+    with_mount("bootstrapped-with-file", |mp| {
         let entries: Vec<String> = std::fs::read_dir(mp)
             .expect("readdir root")
             .filter_map(|e| e.ok())
@@ -117,7 +136,8 @@ fn can_ls_root() {
 
 #[test]
 fn can_cat_a_file() {
-    with_mount("basic-hfsplus", |mp| {
+    // `basic-hfsplus` is empty, so use the image that has a file.
+    with_mount("bootstrapped-with-file", |mp| {
         // Find any non-directory, non-empty regular file.
         let mut found_file = false;
         for entry in std::fs::read_dir(mp).expect("readdir root") {

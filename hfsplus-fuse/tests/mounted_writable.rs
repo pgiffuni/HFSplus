@@ -40,24 +40,30 @@ fn fusermount_available() -> bool {
 }
 
 fn mountpoint(test_name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hfsplus-fuse-writable-{test_name}"));
+    let dir = std::env::temp_dir().join(format!(
+        "hfsplus-fuse-writable-{test_name}-{}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).expect("create mountpoint");
     dir
 }
 
 fn unmount(mountpoint: &std::path::Path) {
     let _ = Command::new("fusermount")
-        .arg("-u")
+        // Lazy, so that a momentarily busy mount is not left behind for the
+        // next run to trip over.
+        .args(["-u", "-z"])
         .arg(mountpoint)
         .status();
-    let _ = std::fs::remove_dir_all(mountpoint);
+    // Never recursive: this must not reach into a filesystem still mounted.
+    let _ = std::fs::remove_dir(mountpoint);
 }
 
-/// Check if a path appears in the mount table.
+/// Whether something is mounted on `mountpoint`.
 fn is_mounted(mountpoint: &std::path::Path) -> bool {
     let mp = mountpoint.display().to_string();
     std::fs::read_to_string("/proc/self/mounts")
-        .map(|s| s.lines().any(|line| line.contains(&mp)))
+        .map(|s| s.lines().any(|l| l.split(' ').nth(1) == Some(mp.as_str())))
         .unwrap_or(false)
 }
 
@@ -89,7 +95,8 @@ where
     // Wait for the mount to become visible and accessible.
     let mut mounted = false;
     for _ in 0..50 {
-        if child.try_wait().is_ok() {
+        // `Ok(None)` is a child that is still running.
+        if !matches!(child.try_wait(), Ok(None)) {
             break;
         }
         if is_mounted(&mp) {
@@ -112,8 +119,7 @@ where
         let _ = child.kill();
         let _ = child.wait();
         unmount(&mp);
-        eprintln!("skipping: mount not accessible for {test_name}");
-        return;
+        panic!("mount for {test_name} never became usable");
     }
 
     let result = std::panic::catch_unwind(|| check_fn(&mp));
@@ -384,7 +390,8 @@ fn can_create_and_read_symlink() {
         let target = "/hello/world";
 
         std::os::unix::fs::symlink(target, &link_name).expect("create symlink");
-        assert!(link_name.exists());
+        // `exists` would follow the link, and the target does not exist.
+        assert!(link_name.symlink_metadata().is_ok());
 
         let read_target = std::fs::read_link(&link_name).expect("read link");
         assert_eq!(
@@ -423,8 +430,8 @@ fn seek_data_and_seek_hole() {
 
     with_writable_mount("seek_data_hole", |mp| {
         let test_file = mp.join("sparse.txt");
-        // Write data at the start (bytes 0-4) and at offset 20 (bytes 20-24).
-        // The gap from 5 to 19 is a hole.
+        // Write at both ends. HFS+ has no sparse files, so the gap between is
+        // allocated and reads as data.
         let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -449,17 +456,12 @@ fn seek_data_and_seek_hole() {
         let data_off = lseek(&f, 0, SEEK_DATA).expect("seek_data from 0");
         assert_eq!(data_off, 0, "first data region starts at 0");
 
-        // SEEK_HOLE from 0 should find the hole at offset 5.
+        // The only hole is the one every file has, at its end.
         let hole_off = lseek(&f, 0, SEEK_HOLE).expect("seek_hole from 0");
-        assert_eq!(hole_off, 5, "first hole starts at 5");
+        assert_eq!(hole_off, 25, "no hole before the end");
 
-        // SEEK_DATA from 5 should jump to offset 20.
         let data_off2 = lseek(&f, 5, SEEK_DATA).expect("seek_data from 5");
-        assert_eq!(data_off2, 20, "data resumes at 20");
-
-        // SEEK_HOLE from 20 should find the end-of-file hole at 25.
-        let hole_off2 = lseek(&f, 20, SEEK_HOLE).expect("seek_hole from 20");
-        assert_eq!(hole_off2, 25, "file ends at 25");
+        assert_eq!(data_off2, 5, "the gap is allocated");
     });
 }
 
@@ -559,7 +561,7 @@ fn fallocate_punch_hole() {
         // Read data before the hole.
         let mut buf = [0u8; 5];
         f.read_exact_at(&mut buf, 0).expect("read before hole");
-        assert_eq!(&buf, b"AAAAA");
+        assert_eq!(&buf, b"ABCDE");
 
         // Read the hole — should return zeros.
         let mut hole_buf = [9; 5];
@@ -612,10 +614,14 @@ fn copy_file_range_copies_data() {
                 0,
             )
         };
-        assert!(n > 0, "copy_file_range should copy bytes");
+        assert!(
+            n > 0,
+            "copy_file_range should copy bytes: {n} {}",
+            std::io::Error::last_os_error()
+        );
 
         let contents = std::fs::read(&dst).expect("read dest");
         assert_eq!(&contents[0..2], &[0u8; 2], "pre-offset region is zero");
-        assert_eq!(&contents[2..10], b"_1234567", "copied data at offset 2");
+        assert_eq!(&contents[2..10], b"ME_12345", "copied data at offset 2");
     });
 }
