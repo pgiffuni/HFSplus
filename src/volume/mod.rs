@@ -344,6 +344,27 @@ impl<'a, D: BlockDevice + ?Sized> Volume<'a, D> {
         Ok((out, next_cursor))
     }
 
+    /// Follow a hard link to its indirect node, keeping the link's name. Any
+    /// other object is returned unchanged.
+    pub fn resolve_link(&self, object: Object) -> Result<Object> {
+        let Object::File(link) = &object else {
+            return Ok(object);
+        };
+        if !link.is_hard_link {
+            return Ok(object);
+        }
+        let inode = self.lookup_cnid(Cnid(link.bsd_info.special))?;
+        match inode {
+            Some(Object::File(mut inode)) => {
+                inode.name = link.name.clone();
+                Ok(Object::File(inode))
+            }
+            _ => Err(Error::NotFound {
+                what: "hard link target inode",
+            }),
+        }
+    }
+
     /// Resolve a CNID to its object, wherever it is in the tree.
     ///
     /// This is one B-tree descent rather than a scan, because an object's thread
@@ -1838,6 +1859,36 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         result
     }
 
+    /// `unlink(2)` or `rmdir(2)`: like [`Self::remove`], but a file's contents
+    /// are released first, in the same transaction.
+    pub fn unlink(&mut self, parent: u32, name: &[u16]) -> Result<u32> {
+        self.begin_transaction()?;
+        let result = self.unlink_inner(parent, name);
+        if result.is_ok() {
+            self.end_transaction()?;
+        } else {
+            self.abandon_transaction();
+        }
+        result
+    }
+
+    fn unlink_inner(&mut self, parent: u32, name: &[u16]) -> Result<u32> {
+        let key = crate::catalog::key::CatalogKey::for_child(Cnid(parent), name);
+        let bytes = self.catalog_record_bytes(&key)?.ok_or(Error::NotFound {
+            what: "catalog entry",
+        })?;
+        let body = Self::record_body_slice(&bytes)
+            .ok_or_else(|| Error::invalid("unlink", "short catalog record"))?;
+        if body.len() == crate::catalog::record::FILE_RECORD_SIZE {
+            let record = crate::catalog::record::FileRecord::parse(body)?;
+            let has_data = record.data_fork.total_blocks > 0 || record.data_fork.logical_size > 0;
+            if !record.is_hard_link() && has_data {
+                self.truncate_file_inner(record.file_id.0, 0)?;
+            }
+        }
+        self.remove_inner(parent, name)
+    }
+
     fn remove_inner(&mut self, parent: u32, name: &[u16]) -> Result<u32> {
         let parent_cnid = Cnid(parent);
         let object = {
@@ -2536,151 +2587,129 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         target: u32,
     ) -> Result<u32> {
         use crate::catalog::key::CatalogKey;
-        use crate::catalog::record::{
-            FileRecord, K_HFS_HAS_LINK_CHAIN_MASK, K_HFS_THREAD_EXISTS_MASK, S_IFREG,
-            THREAD_RECORD_NAME_LEN_OFFSET,
-        };
 
-        if name.is_empty() {
-            return Err(Error::invalid("link", "a link cannot have an empty name"));
-        }
-        let parent_cnid = Cnid(parent);
         self.read_folder_record(parent)?;
+        // Check first: promoting the target must not happen for a doomed link.
+        let link_key = CatalogKey::for_child(Cnid(parent), name);
+        if self.catalog_record_bytes(&link_key)?.is_some() {
+            return Err(Error::invalid("link", "the name already exists"));
+        }
         let private_folder = self.ensure_file_hardlinks_folder()?;
-
-        let original = self.read_file_record(target)?;
-        if original.has_link_chain() {
+        if self.read_file_record(target)?.is_hard_link() {
             return Err(Error::invalid(
                 "link",
                 format!("CNID {target} is itself a link; link to the indirect node"),
             ));
         }
 
-        let link_cnid = self.header.next_catalog_id;
-        if link_cnid <= ROOT_FOLDER_ID.0 {
+        // `hfs_makelink`: a first link turns the file into an indirect node and
+        // leaves a link behind under its own name. A failure after that point
+        // leaves a consistent file with one hard link.
+        let inode_name: Vec<u16> = format!("{INODE_NAME_PREFIX}{target}")
+            .encode_utf16()
+            .collect();
+        let inode_key = CatalogKey::for_child(Cnid(private_folder), &inode_name);
+        if self.catalog_record_bytes(&inode_key)?.is_none() {
+            self.promote_to_inode(target, private_folder)?;
+        }
+
+        let mut inode = self.read_file_record(target)?;
+        if inode.reserved1 == 0 {
+            return Err(Error::invalid(
+                "link",
+                format!("CNID {target} has a hard-link inode but no chain head"),
+            ));
+        }
+        let mut tail_cnid = inode.reserved1;
+        let mut tail = self.read_file_record(tail_cnid)?;
+        // Bounded so that a corrupted, cyclic chain cannot hang the walk.
+        let mut budget = self.header.file_count;
+        while tail.bsd_info.group_id != 0 {
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| Error::invalid("link", "the link chain does not end"))?;
+            tail_cnid = tail.bsd_info.group_id;
+            tail = self.read_file_record(tail_cnid)?;
+        }
+
+        let link_cnid = self.insert_link_record(parent, name, target, tail_cnid, private_folder)?;
+        tail.bsd_info.group_id = link_cnid;
+        self.replace_catalog_record(tail_cnid, &tail)?;
+        inode.bsd_info.special = inode.link_count() + 1;
+        self.touch_record(&mut inode)?;
+        self.replace_catalog_record(target, &inode)?;
+        Ok(link_cnid)
+    }
+
+    /// Move the file `target` into the private folder as `iNode<cnid>` and put
+    /// its first link where it was.
+    fn promote_to_inode(&mut self, target: u32, private_folder: u32) -> Result<()> {
+        use crate::catalog::key::CatalogKey;
+        use crate::catalog::record::{K_HFS_HAS_LINK_CHAIN_MASK, K_HFS_PLUS_FILE_THREAD_RECORD};
+
+        let (old_parent, old_name) = self.inode_location(target)?;
+        let old_key = CatalogKey::for_child(Cnid(old_parent), &old_name);
+        let thread_key = CatalogKey::for_child(Cnid(target), &[]);
+        let inode_name: Vec<u16> = format!("{INODE_NAME_PREFIX}{target}")
+            .encode_utf16()
+            .collect();
+
+        let mut inode = self.read_file_record(target)?;
+        inode.flags |= K_HFS_HAS_LINK_CHAIN_MASK;
+        inode.bsd_info.special = 1; // linkCount
+        inode.reserved1 = self.header.next_catalog_id; // hl_firstLinkID
+
+        let mut record = CatalogKey::for_child(Cnid(private_folder), &inode_name).to_record();
+        record.extend_from_slice(&inode.to_bytes());
+        let mut thread = thread_key.to_record();
+        thread.extend_from_slice(&thread_body(
+            K_HFS_PLUS_FILE_THREAD_RECORD,
+            private_folder,
+            &inode_name,
+        ));
+
+        self.insert_catalog_record(&record)?;
+        self.remove_catalog_record(&old_key)?;
+        self.remove_catalog_record(&thread_key)?;
+        self.insert_catalog_record(&thread)?;
+        self.change_folder_valence(private_folder, 1)?;
+        self.change_folder_valence(old_parent, -1)?;
+        self.insert_link_record(old_parent, &old_name, target, 0, private_folder)?;
+        Ok(())
+    }
+
+    /// Create one link record and its thread, as `createindirectlink` does.
+    fn insert_link_record(
+        &mut self,
+        parent: u32,
+        name: &[u16],
+        inode: u32,
+        prev: u32,
+        private_folder: u32,
+    ) -> Result<u32> {
+        use crate::catalog::key::CatalogKey;
+        use crate::catalog::record::{
+            FileRecord, K_HFS_HAS_LINK_CHAIN_MASK, K_HFS_PLUS_FILE_THREAD_RECORD,
+            K_HFS_THREAD_EXISTS_MASK, S_IFREG,
+        };
+
+        let cnid = self.header.next_catalog_id;
+        if cnid <= ROOT_FOLDER_ID.0 {
             return Err(Error::invalid(
                 "volume_header.nextCatalogID",
-                format!("{link_cnid} is at or below the reserved CNID range"),
+                format!("{cnid} is at or below the reserved CNID range"),
             ));
         }
         let now =
             crate::timestamp::now_hfs(self.header.has_expanded_times()).map_err(|e| Error::Io {
                 message: e.to_string(),
             })?;
+        // Links are matched to their volume by this date.
+        let created = self.read_folder_record(private_folder)?.create_date;
 
-        // Step 1: find the record at its old location. Its key comes from its thread
-        // record, not from `name` -- `name` is the link being created, which may be
-        // anywhere, and the file being linked is wherever it already is.
-        let target_thread_key = CatalogKey::for_child(Cnid(target), &[]);
-        let old_thread = self
-            .catalog_record_bytes(&target_thread_key)?
-            .ok_or(Error::NotFound {
-                what: "thread record",
-            })?;
-        let key_size = 2 + usize::from(u16::from_be_bytes([old_thread[0], old_thread[1]]));
-        let body = old_thread.get(key_size..).ok_or(Error::Truncated {
-            what: "thread record body",
-            needed: key_size,
-            available: old_thread.len(),
-        })?;
-        let target_parent = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
-        let name_len = usize::from(u16::from_be_bytes([body[8], body[9]]));
-        let target_name: Vec<u16> = body
-            .get(10..10 + name_len * 2)
-            .ok_or(Error::Truncated {
-                what: "thread record name",
-                needed: 10 + name_len * 2,
-                available: body.len(),
-            })?
-            .chunks(2)
-            .map(|c| u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]))
-            .collect();
-        let target_key = CatalogKey::for_child(Cnid(target_parent), &target_name);
-        let old_record = self
-            .catalog_record_bytes(&target_key)?
-            .ok_or(Error::NotFound {
-                what: "catalog record",
-            })?;
-
-        // "Has this file been linked already?" is asked by looking for its indirect
-        // node, not by reading `linkCount`: `lib_fsck_hfs` wants that count to be 1
-        // for a file with one hard link, so it cannot double as "how many links".
-        //
-        // If the inode already exists, this is a *subsequent* link: the chain must
-        // be threaded rather than a new inode being created. If it does not, the
-        // file's record is *moved* into the private folder to become the inode.
-        let inode_name: Vec<u16> = format!("{}{}", INODE_NAME_PREFIX, target)
-            .encode_utf16()
-            .collect();
-        let inode_key = CatalogKey::for_child(Cnid(private_folder), &inode_name);
-        let inode_exists = self.catalog_record_bytes(&inode_key)?.is_some();
-
-        // For the chaining case: walk the chain from firstLinkID to find the tail,
-        // so the new link can be appended. `cat_lookup_lastlink` in Apple walks
-        // `hl_nextLinkID` from the head recorded in the inode's `reserved1`.
-        let chain_tail: Option<u32> = if inode_exists {
-            let inode = self.read_file_record(target)?;
-            let head = inode.reserved1;
-            if head == 0 {
-                return Err(Error::invalid(
-                    "link",
-                    format!("CNID {target} has a hard-link inode but no chain head"),
-                ));
-            }
-            let mut current = head;
-            loop {
-                let link_rec = self.read_file_record(current)?;
-                match link_rec.bsd_info.group_id {
-                    0 => break Some(current),
-                    next => current = next,
-                }
-            }
-        } else {
-            None
-        };
-        let link_key = CatalogKey::for_child(parent_cnid, name);
-
-        // A file thread record: `recordType(2) reserved(2) parentID(4) nameLen(2) name`.
-        let thread_body = |parent: u32, n: &[u16]| -> Vec<u8> {
-            let mut v = vec![0u8; THREAD_RECORD_NAME_LEN_OFFSET + 2 + n.len() * 2];
-            v[0..2].copy_from_slice(
-                &crate::catalog::record::K_HFS_PLUS_FILE_THREAD_RECORD.to_be_bytes(),
-            );
-            v[4..8].copy_from_slice(&parent.to_be_bytes());
-            v[THREAD_RECORD_NAME_LEN_OFFSET..THREAD_RECORD_NAME_LEN_OFFSET + 2]
-                .copy_from_slice(&(n.len() as u16).to_be_bytes());
-            for (i, unit) in n.iter().enumerate() {
-                let at = THREAD_RECORD_NAME_LEN_OFFSET + 2 + i * 2;
-                v[at..at + 2].copy_from_slice(&unit.to_be_bytes());
-            }
-            v
-        };
-
-        // The indirect node: the file's own record, moved. It keeps its forks -- the
-        // data lives here -- and its count is the number of links pointing at it.
-        let mut indnode = original;
-        indnode.bsd_info.special = 1; // linkCount
-                                      // The inode's flags are NOT changed. It is the original file's record moved
-                                      // by `cat_rename`, which does not touch flags; `createindirectlink` sets
-                                      // `ca_recflags` on the link it creates and on nothing else. Setting the
-                                      // chain bit here makes `HardLinkCheck.c` bucket the inode under `special` --
-                                      // which on an inode is the link count, not a reference -- so it lands in a
-                                      // bucket no link joins.
-                                      // `hl_firstLinkID` is documented "Valid only if HasLinkChain flag is set
-                                      // (indirect nodes only)", so the head is marked here.
-        indnode.reserved1 = link_cnid;
-        indnode.attribute_mod_date = now;
-        let mut inode_record = inode_key.to_record();
-        inode_record.extend_from_slice(&indnode.to_bytes());
-
-        let mut inode_thread = target_thread_key.to_record();
-        inode_thread.extend_from_slice(&thread_body(private_folder, &inode_name));
-
-        // The link record: built from `createindirectlink`'s attribute set rather than
-        // by copying the target, because three things in it are not a copy's.
         let mut link = FileRecord {
-            file_id: Cnid(link_cnid),
-            create_date: now,
+            file_id: Cnid(cnid),
+            create_date: created,
             content_mod_date: now,
             attribute_mod_date: now,
             access_date: now,
@@ -2692,241 +2721,26 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         link.bsd_info.file_mode = S_IFREG | 0o444;
         link.bsd_info.admin_flags = UF_IMMUTABLE;
         link.bsd_info.owner_flags = UF_IMMUTABLE;
-        link.bsd_info.special = target; // hl_linkReference: the inode's CNID
-        link.bsd_info.owner_id = chain_tail.unwrap_or(0); // hl_prevLinkID
-        link.bsd_info.group_id = 0; // hl_nextLinkID (new tail)
-                                    // TN1150: the type and creator go in **userInfo** -- the `FileInfo` at
-                                    // offset 48. `finderInfo` is the `ExtendedFileInfo` at 64 and has no such
-                                    // fields, so writing them there produces a record nothing recognises as a
-                                    // link: `CatalogCheck.c` decides `islink` from
-                                    // `file->userInfo.fdType == kHardLinkFileType &&
-                                    //  file->userInfo.fdCreator == kHFSPlusCreator`, and a record that fails
-                                    // that test is treated as an ordinary file -- whose `special` is then read
-                                    // as a link *count*, and a count of 17 is "incorrect number of links".
+        link.bsd_info.special = inode; // hl_linkReference
+        link.bsd_info.owner_id = prev; // hl_prevLinkID
         link.user_info[0..4].copy_from_slice(&K_HARD_LINK_FILE_TYPE.to_be_bytes());
         link.user_info[4..8].copy_from_slice(&K_HFS_PLUS_CREATOR.to_be_bytes());
         link.user_info[8..10].copy_from_slice(&K_HAS_BEEN_INITED.to_be_bytes());
-        link.data_fork = crate::format::fork::ForkData::EMPTY;
-        link.resource_fork = crate::format::fork::ForkData::EMPTY;
-        let mut link_record = link_key.to_record();
-        link_record.extend_from_slice(&link.to_bytes());
 
-        let link_thread_key = CatalogKey::for_child(Cnid(link_cnid), &[]);
-        let mut link_thread = link_thread_key.to_record();
-        link_thread.extend_from_slice(&thread_body(parent, name));
+        let mut record = CatalogKey::for_child(Cnid(parent), name).to_record();
+        record.extend_from_slice(&link.to_bytes());
+        let mut thread = CatalogKey::for_child(Cnid(cnid), &[]).to_record();
+        thread.extend_from_slice(&thread_body(K_HFS_PLUS_FILE_THREAD_RECORD, parent, name));
 
-        // Does the link land where the file was? If so the user-visible side keeps
-        // exactly one entry and neither folder's count moves.
-        //
-        // For a subsequent link the file is not moved, so same_slot would mean the
-        // link's key collides with the target's record -- refuse that.
-        let same_slot = target_parent == parent && target_name == name;
-        if inode_exists && same_slot {
-            return Err(Error::invalid(
-                "link",
-                "cannot create a hard link at the target's own name",
-            ));
-        }
-        // For a subsequent link: the inode is not relocated, so only the new
-        // link's entry in `parent` causes a valence change. The target_parent
-        // valence must not move because the inode stays where it is.
-
-        // Save old bytes for the first-link undo (the target's record and thread
-        // are moved, not copied). For a subsequent link they stay in place.
-        let tail_old_bytes: Option<Vec<u8>> = chain_tail.and_then(|tail_cnid| {
-            let tail_key = CatalogKey::for_child(Cnid(tail_cnid), &[]);
-            self.catalog_record_bytes(&tail_key).ok().flatten()
-        });
-        let inode_old_bytes_chain: Option<Vec<u8>> = if inode_exists {
-            self.catalog_record_bytes(&inode_key).ok().flatten()
-        } else {
-            None
-        };
-
-        self.write_header_u32(64, link_cnid + 1)?;
-
-        if !inode_exists {
-            // First link: move the file's record into the private folder as the
-            // inode (iNode<cnid>), leaving the link record behind. This is the
-            // cat_rename portion of `hfs_makelink`/`createindirectlink`.
-            self.insert_catalog_record(&inode_record)?;
-            if let Err(e) = self.remove_catalog_record(&target_key) {
-                let _ = self.remove_catalog_record(&inode_key);
-                return Err(e);
-            }
-            if let Err(e) = self.remove_catalog_record(&target_thread_key) {
-                let _ = self.insert_catalog_record(&old_record);
-                let _ = self.remove_catalog_record(&inode_key);
-                return Err(e);
-            }
-            if let Err(e) = self.insert_catalog_record(&inode_thread) {
-                let _ = self.insert_catalog_record(&old_record);
-                let _ = self.insert_catalog_record(&old_thread);
-                let _ = self.remove_catalog_record(&inode_key);
-                return Err(e);
-            }
-        } else {
-            // Subsequent link: thread the chain. Walk to the tail and append the
-            // new link, then bump the inode's linkCount.
-            let tail_cnid = chain_tail.expect("chain_tail is Some when inode_exists");
-            let mut tail = self.read_file_record(tail_cnid)?;
-            tail.bsd_info.group_id = link_cnid;
-            if let Err(e) = self.replace_catalog_record(tail_cnid, &tail) {
-                if let Some(ref bytes) = tail_old_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(tail_cnid, body);
-                    }
-                }
-                return Err(e);
-            }
-            let mut inode = self.read_file_record(target)?;
-            inode.bsd_info.special = inode.link_count() + 1;
-            if let Err(e) = self.replace_catalog_record(target, &inode) {
-                if let Some(ref bytes) = tail_old_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(tail_cnid, body);
-                    }
-                }
-                return Err(e);
-            }
-        }
-
-        // cat_createlink: thread first, then the record.
-        if let Err(e) = self.insert_catalog_record(&link_thread) {
-            if inode_exists {
-                // Undo the chain update.
-                if let Some(ref bytes) = inode_old_bytes_chain {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(target, body);
-                    }
-                }
-                if let Some(ref bytes) = tail_old_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                    }
-                }
-            } else {
-                // Undo the move.
-                let _ = self.remove_catalog_record(&inode_key);
-                let _ = self.insert_catalog_record(&old_record);
-                let _ = self.insert_catalog_record(&old_thread);
-            }
-            return Err(e);
-        }
-        if let Err(e) = self.insert_catalog_record(&link_record) {
-            let _ = self.remove_catalog_record(&link_thread_key);
-            if inode_exists {
-                if let Some(ref bytes) = inode_old_bytes_chain {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(target, body);
-                    }
-                }
-                if let Some(ref bytes) = tail_old_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                    }
-                }
-            } else {
-                let _ = self.remove_catalog_record(&inode_key);
-                let _ = self.insert_catalog_record(&old_record);
-                let _ = self.insert_catalog_record(&old_thread);
-                let _ = self.change_folder_valence(private_folder, -1);
-            }
-            return Err(e);
-        }
-        if !inode_exists {
-            if let Err(e) = self.change_folder_valence(private_folder, 1) {
-                let _ = self.remove_catalog_record(&link_key);
-                let _ = self.remove_catalog_record(&link_thread_key);
-                let _ = self.remove_catalog_record(&inode_key);
-                let _ = self.insert_catalog_record(&old_record);
-                let _ = self.insert_catalog_record(&old_thread);
-                return Err(e);
-            }
-        }
-        if !same_slot && !inode_exists {
-            // First link not in the same slot: the file was moved out of
-            // target_parent.
-            if let Err(e) = self.change_folder_valence(target_parent, -1) {
-                if inode_exists {
-                    unreachable!("inode_exists is false here");
-                }
-                let _ = self.remove_catalog_record(&link_key);
-                let _ = self.remove_catalog_record(&link_thread_key);
-                let _ = self.change_folder_valence(private_folder, -1);
-                let _ = self.remove_catalog_record(&inode_key);
-                let _ = self.insert_catalog_record(&old_record);
-                let _ = self.insert_catalog_record(&old_thread);
-                return Err(e);
-            }
-        }
-        if !same_slot {
-            // A new entry appears in parent (the link), regardless of whether
-            // this is the first or a subsequent link.
-            if let Err(e) = self.change_folder_valence(parent, 1) {
-                if !same_slot && !inode_exists {
-                    let _ = self.change_folder_valence(target_parent, 1);
-                }
-                if inode_exists {
-                    if let Some(ref bytes) = tail_old_bytes {
-                        if let Some(body) = Self::record_body_slice(bytes) {
-                            let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                        }
-                    }
-                    if let Some(ref bytes) = inode_old_bytes_chain {
-                        if let Some(body) = Self::record_body_slice(bytes) {
-                            let _ = self.replace_catalog_body(target, body);
-                        }
-                    }
-                } else {
-                    let _ = self.remove_catalog_record(&link_key);
-                    let _ = self.remove_catalog_record(&link_thread_key);
-                    let _ = self.change_folder_valence(private_folder, -1);
-                    let _ = self.remove_catalog_record(&inode_key);
-                    let _ = self.insert_catalog_record(&old_record);
-                    let _ = self.insert_catalog_record(&old_thread);
-                }
-                return Err(e);
-            }
-        }
-
-        self.header.next_catalog_id = link_cnid + 1;
-        let file_count = self.header.file_count + 1;
-        self.header.file_count = file_count;
-        if let Err(e) = self.write_header_u32(32, file_count) {
-            // Undo all valences and records. The link was inserted in `parent`;
-            // for a first link the file was also moved out of `target_parent`
-            // into the private folder.
-            if !same_slot {
-                let _ = self.change_folder_valence(parent, -1);
-                if !inode_exists {
-                    let _ = self.change_folder_valence(target_parent, 1);
-                }
-            }
-            if !inode_exists {
-                let _ = self.change_folder_valence(private_folder, -1);
-            } else {
-                if let Some(ref bytes) = tail_old_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                    }
-                }
-                if let Some(ref bytes) = inode_old_bytes_chain {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(target, body);
-                    }
-                }
-            }
-            let _ = self.remove_catalog_record(&link_key);
-            let _ = self.remove_catalog_record(&link_thread_key);
-            if !inode_exists {
-                let _ = self.remove_catalog_record(&inode_key);
-                let _ = self.insert_catalog_record(&old_record);
-                let _ = self.insert_catalog_record(&old_thread);
-            }
-            return Err(e);
-        }
-        Ok(link_cnid)
+        self.header.next_catalog_id = cnid + 1;
+        self.write_header_u32(64, cnid + 1)?;
+        self.insert_catalog_record(&thread)?;
+        self.insert_catalog_record(&record)?;
+        self.change_folder_valence(parent, 1)?;
+        let files = self.header.file_count + 1;
+        self.write_header_u32(32, files)?;
+        self.header.file_count = files;
+        Ok(cnid)
     }
 
     /// Create a directory hard link to `target` named `name` inside `parent`.
@@ -8136,7 +7950,7 @@ fn map_rec_size_check(_node_size: usize) {}
 ///
 /// Mining reference: `HFSPLUSMETADATAFOLDER` in `core/hfs_format.h`, used as
 /// `hfs_private_names[FILE_HARDLINKS]` in `core/hfs_link.c`.
-pub const FILE_HARDLINKS_FOLDER: &str = "\u{2500}\u{2500}\u{2500}\u{2500}HFS+ Private Data";
+pub const FILE_HARDLINKS_FOLDER: &str = "\0\0\0\0HFS+ Private Data";
 
 /// The name Apple's private folder for **directory** hard links carries.
 ///
@@ -8148,6 +7962,17 @@ pub const FILE_HARDLINKS_FOLDER: &str = "\u{2500}\u{2500}\u{2500}\u{2500}HFS+ Pr
 /// `core/hfs_format.h` distinguishes `FILE_HARDLINKS` (for file hard links)
 /// and `DIR_HARDLINKS` (for directory hard links).
 pub const DIR_HARDLINKS_FOLDER: &str = ".HFS+ Private Directory Data\r";
+
+/// The body of a thread record: `recordType, reserved, parentID, nodeName`.
+fn thread_body(record_type: i16, parent: u32, name: &[u16]) -> Vec<u8> {
+    use crate::catalog::record::THREAD_RECORD_NAME_LEN_OFFSET as NAME_LEN;
+    let mut body = vec![0u8; NAME_LEN + 2];
+    body[0..2].copy_from_slice(&record_type.to_be_bytes());
+    body[4..8].copy_from_slice(&parent.to_be_bytes());
+    body[NAME_LEN..NAME_LEN + 2].copy_from_slice(&(name.len() as u16).to_be_bytes());
+    body.extend(name.iter().flat_map(|unit| unit.to_be_bytes()));
+    body
+}
 
 /// `kHFSThreadExistsMask` -- the record's flags say its thread record exists.
 /// `createindirectlink` sets it alongside `kHFSHasLinkChainMask`, and a link record

@@ -14,7 +14,9 @@
 //! from a newly-opened `FileDevice`, then invalidate the cached read volume.
 
 use std::ffi::OsStr;
+use std::mem::ManuallyDrop;
 use std::os::unix::ffi::OsStrExt;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::RwLock;
 use std::time::Duration;
@@ -46,16 +48,46 @@ const TTL: Duration = Duration::from_secs(1);
 
 /// Holds a `FileDevice` and the `Volume` that borrows it.
 ///
-/// Both are owned together so the volume's borrow of the device is valid for
-/// the lifetime of this struct. The `FileDevice` is dropped before the `Volume`
-/// (Rust drops struct fields in reverse declaration order), so the borrowed
-/// reference remains valid.
+/// The device lives in its own heap allocation, so its address does not change
+/// when the holder moves. `Drop` releases the volume before the device.
 pub struct VolumeHolder {
-    _device: FileDevice,
-    volume: Volume<'static, FileDevice>,
+    volume: ManuallyDrop<Volume<'static, FileDevice>>,
+    device: NonNull<FileDevice>,
+}
+
+// SAFETY: `device` is uniquely owned by the holder and only ever read through
+// shared references, so these follow from `FileDevice` and `Volume` themselves.
+unsafe impl Send for VolumeHolder where FileDevice: Send + Sync {}
+unsafe impl Sync for VolumeHolder where FileDevice: Sync {}
+
+impl Drop for VolumeHolder {
+    fn drop(&mut self) {
+        // SAFETY: the borrower goes first, then the allocation it borrowed,
+        // which came from `Box::new` in `VolumeHolder::open`.
+        unsafe {
+            ManuallyDrop::drop(&mut self.volume);
+            drop(Box::from_raw(self.device.as_ptr()));
+        }
+    }
 }
 
 impl VolumeHolder {
+    fn open(image_path: &str) -> hfsplus::Result<Self> {
+        let device = NonNull::from(Box::leak(Box::new(FileDevice::open(image_path)?)));
+        // SAFETY: the allocation lives until `Drop`, after the volume is gone.
+        match Volume::open(unsafe { &*device.as_ptr() }) {
+            Ok(volume) => Ok(Self {
+                volume: ManuallyDrop::new(volume),
+                device,
+            }),
+            Err(e) => {
+                // SAFETY: nothing borrows the device: opening the volume failed.
+                drop(unsafe { Box::from_raw(device.as_ptr()) });
+                Err(e)
+            }
+        }
+    }
+
     /// The cached read-only volume.
     #[doc(hidden)]
     pub fn volume(&self) -> &Volume<'static, FileDevice> {
@@ -63,14 +95,10 @@ impl VolumeHolder {
     }
 }
 
-/// Create a `VolumeHolder` by opening `image_path` read-only.
-///
-/// This encapsulates the transmute from `&'a FileDevice` to `'static`: the
-/// `FileDevice` is moved into the `VolumeHolder` alongside the `Volume`, so the
-/// borrowed reference remains valid for the holder's lifetime.
+/// Open `image_path` read-only and check that it can be served.
 fn make_holder(image_path: &str) -> hfsplus::Result<(VolumeHolder, bool)> {
-    let device = FileDevice::open(image_path)?;
-    let volume = Volume::open(&device)?;
+    let holder = VolumeHolder::open(image_path)?;
+    let volume = holder.volume();
 
     // Refuse volumes marked with kHFSContentProtectionMask (bit 30). This flag
     // indicates the volume *may* contain content-protected files whose data
@@ -85,14 +113,7 @@ fn make_holder(image_path: &str) -> hfsplus::Result<(VolumeHolder, bool)> {
     }
 
     let expanded = volume.header().has_expanded_times();
-    let volume: Volume<'static, FileDevice> = unsafe { std::mem::transmute(volume) };
-    Ok((
-        VolumeHolder {
-            _device: device,
-            volume,
-        },
-        expanded,
-    ))
+    Ok((holder, expanded))
 }
 
 /// The FUSE filesystem object.
@@ -284,6 +305,10 @@ impl HfsPlusFilesystem {
                 .contains(&name.as_str())
             });
         }
+        let entries = entries
+            .into_iter()
+            .map(|e| holder.volume.resolve_link(e))
+            .collect::<hfsplus::Result<Vec<_>>>()?;
         Ok((holder, entries))
     }
 
@@ -403,7 +428,11 @@ impl Filesystem for HfsPlusFilesystem {
         let parent_cnid = inode_to_cnid(parent);
 
         match self.get_read_volume() {
-            Ok(holder) => match holder.volume.lookup(parent_cnid, &utf16) {
+            Ok(holder) => match holder
+                .volume
+                .lookup(parent_cnid, &utf16)
+                .and_then(|o| o.map(|o| holder.volume.resolve_link(o)).transpose())
+            {
                 Ok(Some(object)) => {
                     let attr = object_to_attr(&object, holder.volume(), self.expanded_times);
                     reply.entry(&TTL, &attr, Generation(0));
@@ -767,7 +796,7 @@ impl Filesystem for HfsPlusFilesystem {
         };
 
         let parent_cnid = inode_to_cnid(parent);
-        match self.with_writable(|wvol| wvol.remove(parent_cnid.0, &utf16)) {
+        match self.with_writable(|wvol| wvol.unlink(parent_cnid.0, &utf16)) {
             Ok(_) => reply.ok(),
             Err(e) => reply.error(fuse_errno(&e)),
         }
@@ -783,7 +812,7 @@ impl Filesystem for HfsPlusFilesystem {
         };
 
         let parent_cnid = inode_to_cnid(parent);
-        match self.with_writable(|wvol| wvol.remove(parent_cnid.0, &utf16)) {
+        match self.with_writable(|wvol| wvol.unlink(parent_cnid.0, &utf16)) {
             Ok(_) => reply.ok(),
             Err(e) => reply.error(fuse_errno(&e)),
         }
@@ -811,7 +840,11 @@ impl Filesystem for HfsPlusFilesystem {
             Ok(cnid) => {
                 self.invalidate_volume();
                 match self.get_read_volume() {
-                    Ok(holder) => match holder.volume.lookup_cnid(Cnid(cnid)) {
+                    Ok(holder) => match holder
+                        .volume
+                        .lookup_cnid(Cnid(cnid))
+                        .and_then(|o| o.map(|o| holder.volume.resolve_link(o)).transpose())
+                    {
                         Ok(Some(object)) => {
                             let attr =
                                 object_to_attr(&object, holder.volume(), self.expanded_times);

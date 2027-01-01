@@ -722,7 +722,10 @@ impl FileRecord {
     /// The same code then *repairs* volumes where the bit is wrong, because some
     /// regular files carry the bit with a link count above one (rdar://8505977).
     pub fn is_hard_link(&self) -> bool {
-        self.flags & K_HFS_HAS_LINK_CHAIN_MASK != 0
+        // Not the chain flag: Apple's `hfs_makelink` sets that on the indirect
+        // node as well. A link record is told apart by its type and creator.
+        self.fd_type() == crate::volume::K_HARD_LINK_FILE_TYPE
+            && self.fd_creator() == crate::volume::K_HFS_PLUS_CREATOR
     }
 
     /// The link count: how many hard links point at this indirect node.
@@ -1276,7 +1279,7 @@ mod tests {
     }
 
     #[test]
-    fn hard_link_status_comes_from_the_flags_not_from_special() {
+    fn hard_link_status_comes_from_type_and_creator_not_the_chain_flag() {
         // A plain file: the bit is clear, so `special` is the link count.
         let b = file_body();
         let f = FileRecord::parse(&b).unwrap();
@@ -1291,6 +1294,14 @@ mod tests {
         b[2..4].copy_from_slice(&K_HFS_HAS_LINK_CHAIN_MASK.to_be_bytes());
         b[44..48].copy_from_slice(&42u32.to_be_bytes());
         b[4..8].copy_from_slice(&7u32.to_be_bytes()); // reserved1 = hl_firstLinkID
+
+        // The indirect node carries the bit too; only type and creator make a
+        // record a link.
+        let inode = FileRecord::parse(&b).unwrap();
+        assert!(inode.has_link_chain() && !inode.is_hard_link());
+
+        b[48..52].copy_from_slice(&crate::volume::K_HARD_LINK_FILE_TYPE.to_be_bytes());
+        b[52..56].copy_from_slice(&crate::volume::K_HFS_PLUS_CREATOR.to_be_bytes());
         let f = FileRecord::parse(&b).unwrap();
         assert!(f.is_hard_link());
         assert!(f.has_link_chain());

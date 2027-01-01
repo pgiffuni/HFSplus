@@ -73,13 +73,9 @@ sequential (not overlapping), so this is sound without `unsafe`.
 
 ### Lifetime extension
 
-The `Volume` borrows its `FileDevice` (`&'a D`). Both are co-located in
-`VolumeHolder`, and the lifetime is extended to `'static` via `transmute` in the
-adapter. This is sound because:
-- The `FileDevice` is declared before `Volume` in the struct, so Rust drops the
-  volume before the device (reverse declaration order).
-- The `Volume` is only ever accessed through a shared reference (via `Arc`).
-- This operates on the block-device wrapper, not raw image bytes.
+The `Volume` borrows its `FileDevice` (`&'a D`). `VolumeHolder` keeps the
+device in its own heap allocation, so the borrow stays valid when the holder
+moves, and its `Drop` releases the volume before the device.
 
 ## Supported operations
 

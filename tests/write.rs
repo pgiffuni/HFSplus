@@ -1825,15 +1825,9 @@ fn create_a_symlink_and_read_it_back() {
 
 #[test]
 fn a_hard_link_moves_the_data_behind_a_private_node_and_leaves_a_name() {
-    // A hard link is not a second name for one CNID, and it is not a second name in
-    // the user's folder either. `hfs_makelink` *moves* the file's own record into
-    // the metadata directory as `iNode<cnid>` -- keeping its CNID and its forks, and
-    // becoming the indirect node -- and puts a link record where the name was.
-    //
-    // So the original name must be **gone**, the data must live under the private
-    // folder, and the new name must be a link: chain flag set, no forks, the
-    // indirect node's CNID in `special`, read-only, and `hlnk`/`hfs+` in `userInfo`
-    // -- which is what `lib_fsck_hfs` tests to decide a file record is a link.
+    // `hfs_makelink` *moves* the file's own record into the metadata directory as
+    // `iNode<cnid>` -- keeping its CNID and forks -- and puts link records both
+    // where the name was and under the new name.
     let path = copy_fixture(IMAGE).expect("fixture");
     let parent = {
         let dev = FileDevice::open(&path).expect("open");
@@ -1864,12 +1858,12 @@ fn a_hard_link_moves_the_data_behind_a_private_node_and_leaves_a_name() {
     let dev = FileDevice::open(&path).expect("open");
     let vol = Volume::open(&dev).expect("mount");
 
-    assert!(
-        vol.lookup(vol.root_cnid(), &units("orig.bin"))
-            .expect("lookup")
-            .is_none(),
-        "the data moved into the metadata directory, so the original name is gone"
-    );
+    let orig = vol
+        .lookup(vol.root_cnid(), &units("orig.bin"))
+        .expect("lookup")
+        .expect("the original name must survive");
+    let orig = orig.as_file().expect("a file").record;
+    assert_eq!(orig.link_reference().expect("a link").0, target);
 
     let alias = vol
         .lookup(vol.root_cnid(), &units("alias.bin"))
@@ -1933,7 +1927,7 @@ fn a_hard_link_moves_the_data_behind_a_private_node_and_leaves_a_name() {
 #[test]
 fn multiple_hard_links_chain_through_the_indirect_node() {
     // A second link to the same file must be appended to the chain, not refused.
-    // The inode's linkCount climbs to 2, the tail's nextLinkID points at the new
+    // The inode's linkCount climbs to 3 (the original name is one), the tail's nextLinkID points at the new
     // link, and the new link's prevLinkID points back. Removing one link must
     // splice it out of the chain; removing the last must free the inode.
     let path = copy_fixture(IMAGE).expect("fixture");
@@ -1983,12 +1977,12 @@ fn multiple_hard_links_chain_through_the_indirect_node() {
         .expect("lookup by CNID")
         .expect("inode must survive");
     let inode_f = inode.as_file().expect("a file");
-    assert_eq!(inode_f.record.link_count(), 2, "inode reports two links");
+    assert_eq!(inode_f.record.link_count(), 3, "inode reports three links");
 
     // Walk the chain from the inode's firstLinkID (reserved1 on the indirect
-    // node; the hasLinkChain flag lives on links, not on the inode).
+    // node). The head is the link left under the original name.
     let inode_f = inode.as_file().expect("a file");
-    assert_eq!(inode_f.record.link_count(), 2, "inode reports two links");
+    assert_eq!(inode_f.record.link_count(), 3, "inode reports three links");
     let head = Cnid(inode_f.record.reserved1);
     assert_ne!(
         head.0, target,
@@ -2017,33 +2011,17 @@ fn multiple_hard_links_chain_through_the_indirect_node() {
         "link2 references the inode"
     );
 
-    // Verify chain connectivity: one link is the head, the other is the tail.
-    let (head_cnid, tail_cnid, middle_cnid) = if link1 == head.0 {
-        (link1, link2, 0)
-    } else if link2 == head.0 {
-        (link2, link1, 0)
-    } else {
-        // head is one of the links; the other is middle if neither next is 0
-        // after head, but with two links that can't happen.
-        panic!("head link CNID {head:?} is neither of the link CNIDs");
+    // Verify chain connectivity: original name -> first -> second.
+    let record = |cnid: u32| {
+        let object = vol.lookup_cnid(Cnid(cnid)).unwrap().unwrap();
+        object.as_file().unwrap().record
     };
-    let head_rec = vol.lookup_cnid(Cnid(head_cnid)).unwrap().unwrap();
-    let tail_rec = vol.lookup_cnid(Cnid(tail_cnid)).unwrap().unwrap();
-    let head_f = head_rec.as_file().unwrap();
-    let tail_f = tail_rec.as_file().unwrap();
-    assert_eq!(
-        head_f.record.bsd_info.group_id, tail_cnid,
-        "head's nextLinkID must point at the tail"
-    );
-    assert_eq!(
-        tail_f.record.bsd_info.owner_id, head_cnid,
-        "tail's prevLinkID must point at the head"
-    );
-    assert_eq!(
-        tail_f.record.bsd_info.group_id, 0,
-        "tail's nextLinkID must be 0"
-    );
-    let _ = middle_cnid; // no middle link with only two
+    let orig = head.0;
+    assert_eq!(record(orig).bsd_info.group_id, link1);
+    assert_eq!(record(link1).bsd_info.owner_id, orig);
+    assert_eq!(record(link1).bsd_info.group_id, link2);
+    assert_eq!(record(link2).bsd_info.owner_id, link1);
+    assert_eq!(record(link2).bsd_info.group_id, 0, "the tail has no next");
 
     // Both links read the same data as the inode.
     let data = vol.read(&link1_obj, 0, 8).expect("read through link1");
@@ -2078,14 +2056,14 @@ fn multiple_hard_links_chain_through_the_indirect_node() {
     let inode_f = inode.as_file().expect("a file");
     assert_eq!(
         inode_f.record.link_count(),
-        1,
-        "count dropped to 1 after tail removal"
+        2,
+        "count dropped to 2 after tail removal"
     );
 
     let head = Cnid(inode_f.record.reserved1);
     assert_eq!(
-        head.0, link1,
-        "the remaining link must be the head when the tail was removed"
+        head.0, orig,
+        "the head does not move when the tail is removed"
     );
     // Reading through the remaining link must still work.
     let link1_obj = vol
@@ -2111,6 +2089,9 @@ fn multiple_hard_links_chain_through_the_indirect_node() {
         let mut writable = WritableVolume::open(&mut dev).expect("open for mutation");
         writable
             .remove(parent, &units("first.bin"))
+            .expect("remove the second remaining link");
+        writable
+            .remove(parent, &units("orig.bin"))
             .expect("remove the head link");
     }
     dev.sync().expect("flush");
@@ -2132,8 +2113,8 @@ fn multiple_hard_links_chain_through_the_indirect_node() {
     );
     assert_eq!(
         vol.header().file_count,
-        file_count_before - 3,
-        "fileCount: freed two links and one inode"
+        file_count_before - 4,
+        "fileCount: freed three links and one inode"
     );
     let report = hfsplus::check::check(&vol, None).expect("check after last removal");
     assert!(report.is_clean(), "{:?}", report.describe());
@@ -2290,7 +2271,7 @@ fn a_journaled_hard_link_chain_survives_reopen() {
     };
     assert_ne!(link1, link2, "each link has its own CNID");
 
-    // Remove the tail. Chain must be re-threaded and inode linkCount must drop to 1.
+    // Remove the tail. Chain must be re-threaded and inode linkCount must drop to 2.
     {
         let mut dev = FileDevice::open_writable(&path).expect("open writable to remove tail");
         let mut writable = WritableVolume::open(&mut dev).expect("open for mutation");
@@ -2322,19 +2303,19 @@ fn a_journaled_hard_link_chain_survives_reopen() {
     let inode_f = inode.as_file().expect("a file");
     assert_eq!(
         inode_f.record.link_count(),
-        1,
-        "linkCount drops to 1 after removing the tail"
+        2,
+        "linkCount drops to 2 after removing the tail"
     );
 
     // Reading through the remaining link must yield the inode's data.
     let data = vol.read(&head, 0, 4).expect("read through remaining link");
     assert!(!data.is_empty(), "link reads inode data");
 
-    // fileCount: started at N, created two links (+2), removed one link (-1) → N+1.
+    // fileCount: started at N, created three links (+3), removed one (-1) → N+2.
     assert_eq!(
         vol.header().file_count,
-        file_count_before + 1,
-        "fileCount accounts for two links created, one link removed"
+        file_count_before + 2,
+        "fileCount accounts for three links created, one removed"
     );
 
     let report = hfsplus::check::check(&vol, None).expect("check after tail removal");
@@ -2348,8 +2329,11 @@ fn a_journaled_hard_link_chain_survives_reopen() {
         let mut dev = FileDevice::open_writable(&path).expect("open writable to remove head");
         let mut writable = WritableVolume::open(&mut dev).expect("open for mutation");
         writable
-            .remove(parent, &units("jchain1.bin"))
+            .remove(parent, &units("fragmented.bin"))
             .expect("remove head link");
+        writable
+            .remove(parent, &units("jchain1.bin"))
+            .expect("remove last link");
         dev.sync().expect("flush");
     }
 
@@ -2370,7 +2354,7 @@ fn a_journaled_hard_link_chain_survives_reopen() {
     assert_eq!(
         vol.header().file_count,
         file_count_before - 1,
-        "fileCount: two links added, both links and inode freed = net -1"
+        "fileCount: the original file is gone = net -1"
     );
     let report = hfsplus::check::check(&vol, None).expect("check after head removal");
     assert!(report.is_clean(), "{:?}", report.describe());
@@ -4450,8 +4434,8 @@ fn a_journaled_hard_link_is_durable_after_reopen() {
     );
     assert_eq!(
         vol.header().file_count,
-        file_count_before + 1,
-        "fileCount must advance for the link record"
+        file_count_before + 2,
+        "fileCount must advance for both link records"
     );
     assert_fsck_clean(&path, "journaled hard link after reopen");
 }
@@ -4618,6 +4602,9 @@ fn removing_a_hard_link_frees_the_indirect_node_when_count_reaches_zero() {
         let cnid = {
             let mut writable = WritableVolume::open(&mut dev).expect("open for mutation");
             writable
+                .remove(parent, &units("orig.bin"))
+                .expect("remove the original name");
+            writable
                 .remove(parent, &units("alias.bin"))
                 .expect("remove the hard link")
         };
@@ -4646,11 +4633,11 @@ fn removing_a_hard_link_frees_the_indirect_node_when_count_reaches_zero() {
         "the indirect node must be gone when its last link is removed"
     );
 
-    // fileCount must drop by 2: the link record *and* the inode record.
+    // fileCount must drop by 3: both link records and the inode record.
     assert_eq!(
         vol.header().file_count,
-        file_count_before - 2,
-        "fileCount must account for both the link and the inode"
+        file_count_before - 3,
+        "fileCount must account for both links and the inode"
     );
 
     let report = hfsplus::check::check(&vol, None).expect("check");
@@ -4701,6 +4688,9 @@ fn a_journaled_hard_link_removal_is_durable_after_reopen() {
             .remove(parent, &units("fragmented_link.bin"))
             .expect("remove the hard link");
         assert_eq!(removed, link_cnid, "remove returns the link's CNID");
+        writable
+            .remove(parent, &units("fragmented.bin"))
+            .expect("remove the original name");
         dev.sync().expect("flush");
     }
 
@@ -4719,11 +4709,11 @@ fn a_journaled_hard_link_removal_is_durable_after_reopen() {
             .is_none(),
         "the indirect node must be gone after reopen"
     );
-    // fileCount: link created (+1) and then removed (-2: link + inode).
+    // fileCount: two links created (+2), then both and the inode removed (-3).
     assert_eq!(
         vol.header().file_count,
-        file_count_before + 1 - 2,
-        "fileCount must survive reopen: created one link, freed one link + one inode"
+        file_count_before + 2 - 3,
+        "fileCount must survive reopen: created one link, freed two links + one inode"
     );
 
     let report = hfsplus::check::check(&vol, None).expect("check");
