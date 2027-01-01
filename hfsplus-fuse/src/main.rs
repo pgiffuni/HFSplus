@@ -16,12 +16,16 @@ use std::process::ExitCode;
 
 use fuser::Config;
 use fuser::MountOption;
+use fuser::SessionACL;
 use hfsplus_fuse::HfsPlusFilesystem;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("usage: {} <image> <mountpoint> [-r|--readonly]", args[0]);
+        eprintln!(
+            "usage: {} <image> <mountpoint> [-r|--readonly] [--allow-other]",
+            args[0]
+        );
         return ExitCode::from(1);
     }
 
@@ -43,12 +47,21 @@ fn main() -> ExitCode {
         }
     };
 
+    // Needed for users other than the mounter, e.g. when running pjdfstest.
+    let allow_other = args.iter().any(|a| a == "--allow-other");
+
     let mountpoint_path = PathBuf::from(mountpoint);
     let mut config = Config::default();
     if readonly {
         config.mount_options = vec![MountOption::RO, MountOption::FSName("hfsplus".to_string())];
     } else {
         config.mount_options = vec![MountOption::FSName("hfsplus".to_string()), MountOption::RW];
+    }
+
+    // Let the kernel enforce the on-disk mode, owner and group.
+    config.mount_options.push(MountOption::DefaultPermissions);
+    if allow_other {
+        config.acl = SessionACL::All;
     }
 
     match fuser::mount(fs, &mountpoint_path, &config) {

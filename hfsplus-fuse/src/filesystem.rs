@@ -30,11 +30,14 @@ use fuser::{
 
 use hfsplus::blockdev::FileDevice;
 use hfsplus::catalog::lookup::DirCursor;
+use hfsplus::catalog::record::{S_IFDIR, S_IFREG};
 use hfsplus::catalog::Cnid;
-use hfsplus::volume::{Object, Volume, WritableVolume};
+use hfsplus::volume::{
+    Object, Volume, WritableVolume, DIR_HARDLINKS_FOLDER, FILE_HARDLINKS_FOLDER,
+};
 use hfsplus::Error as HfsError;
 
-use crate::attr::{dir_attrs_to_file_attr, file_attrs_to_file_attr};
+use crate::attr::{cnid_to_inode, dir_attrs_to_file_attr, file_attrs_to_file_attr, inode_to_cnid};
 use crate::error::errno_of;
 use crate::handles::{HandleTable, OpenDir, OpenFile};
 
@@ -261,6 +264,71 @@ impl HfsPlusFilesystem {
         holder.volume.lookup_cnid(cnid)
     }
 
+    /// All visible children of a directory. The hard-link metadata folders in
+    /// the root are hidden.
+    fn list_dir(&self, ino: INodeNo) -> hfsplus::Result<(Arc<VolumeHolder>, Vec<Object>)> {
+        let holder = self.get_read_volume()?;
+        let cnid = inode_to_cnid(ino);
+        let (mut entries, _) = holder
+            .volume
+            .read_dir_plus(cnid, DirCursor::start(), usize::MAX)?;
+        if ino == INodeNo::ROOT {
+            entries.retain(|e| {
+                let name = String::from_utf16_lossy(e.name());
+                ![
+                    FILE_HARDLINKS_FOLDER,
+                    DIR_HARDLINKS_FOLDER,
+                    ".journal",
+                    ".journal_info_block",
+                ]
+                .contains(&name.as_str())
+            });
+        }
+        Ok((holder, entries))
+    }
+
+    /// Give a just-created object the caller's ownership and requested mode,
+    /// then return its attributes as stored on disk.
+    fn finish_create(
+        &self,
+        req: &Request,
+        parent: Cnid,
+        cnid: u32,
+        mode: Option<u32>,
+    ) -> hfsplus::Result<fuser::FileAttr> {
+        let parent_info = match self.lookup_cnid(parent)? {
+            Some(Object::Directory(d)) => Some((d.bsd_info.file_mode, d.bsd_info.group_id)),
+            _ => None,
+        };
+        // BSD always inherits the directory's group; Linux only under setgid.
+        let gid = match parent_info {
+            Some((m, g)) if cfg!(not(target_os = "linux")) || m & 0o2000 != 0 => g,
+            _ => req.gid(),
+        };
+        let changes = hfsplus::volume::FileMetadataChanges {
+            mode,
+            uid: Some(req.uid()),
+            gid: Some(gid),
+            atime: None,
+            mtime: None,
+            ctime: None,
+            birthtime: None,
+            finder_info: None,
+        };
+        self.with_writable(|wvol| wvol.modify_file_metadata(cnid, changes))?;
+
+        let holder = self.get_read_volume()?;
+        let object = holder
+            .volume
+            .lookup_cnid(Cnid(cnid))?
+            .ok_or(HfsError::NotFound { what: "inode" })?;
+        Ok(object_to_attr(
+            &object,
+            holder.volume(),
+            self.expanded_times,
+        ))
+    }
+
     /// Invalidate the cached read volume so the next read sees fresh data.
     #[doc(hidden)]
     pub fn invalidate_volume(&self) {
@@ -310,53 +378,6 @@ fn utf16_to_bytes(name: &[u16]) -> Vec<u8> {
     s.into_bytes()
 }
 
-/// Build a synthetic `FileAttr` for a file created by `create_file`.
-///
-/// The catalog record has just been written; a fresh read may not yet see it
-/// on all backends, so synthesize the best-effort attributes.
-fn synthetic_file_attr(cnid: u32) -> fuser::FileAttr {
-    let now = std::time::SystemTime::now();
-    fuser::FileAttr {
-        ino: fuser::INodeNo(cnid as u64),
-        size: 0,
-        blocks: 0,
-        atime: now,
-        mtime: now,
-        ctime: now,
-        crtime: now,
-        kind: FileType::RegularFile,
-        perm: 0o644,
-        nlink: 1,
-        uid: 0,
-        gid: 0,
-        rdev: 0,
-        blksize: 0,
-        flags: 0,
-    }
-}
-
-/// Build a synthetic `FileAttr` for a directory created by `create_folder`.
-fn synthetic_dir_attr(cnid: u32) -> fuser::FileAttr {
-    let now = std::time::SystemTime::now();
-    fuser::FileAttr {
-        ino: fuser::INodeNo(cnid as u64),
-        size: 0,
-        blocks: 0,
-        atime: now,
-        mtime: now,
-        ctime: now,
-        crtime: now,
-        kind: FileType::Directory,
-        perm: 0o755,
-        nlink: 2,
-        uid: 0,
-        gid: 0,
-        rdev: 0,
-        blksize: 0,
-        flags: 0,
-    }
-}
-
 impl Filesystem for HfsPlusFilesystem {
     fn init(
         &mut self,
@@ -379,7 +400,7 @@ impl Filesystem for HfsPlusFilesystem {
                 return;
             }
         };
-        let parent_cnid = Cnid(parent.0 as u32);
+        let parent_cnid = inode_to_cnid(parent);
 
         match self.get_read_volume() {
             Ok(holder) => match holder.volume.lookup(parent_cnid, &utf16) {
@@ -404,7 +425,7 @@ impl Filesystem for HfsPlusFilesystem {
                 return;
             }
         };
-        match holder.volume.lookup_cnid(Cnid(ino.0 as u32)) {
+        match holder.volume.lookup_cnid(inode_to_cnid(ino)) {
             Ok(Some(object)) => {
                 let attr = object_to_attr(&object, holder.volume(), self.expanded_times);
                 reply.attr(&TTL, &attr);
@@ -415,7 +436,7 @@ impl Filesystem for HfsPlusFilesystem {
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        match self.lookup_cnid(Cnid(ino.0 as u32)) {
+        match self.lookup_cnid(inode_to_cnid(ino)) {
             Ok(Some(object)) => match self.get_read_volume() {
                 Ok(holder) => match holder.volume.read_link(&object) {
                     Ok(target) => reply.data(target.as_bytes()),
@@ -441,7 +462,7 @@ impl Filesystem for HfsPlusFilesystem {
         const SEEK_DATA: i32 = 4;
         const SEEK_HOLE: i32 = 8;
 
-        let cnid = Cnid(ino.0 as u32);
+        let cnid = inode_to_cnid(ino);
         let result = match self.get_read_volume() {
             Ok(holder) => match self.lookup_cnid(cnid) {
                 Ok(Some(object)) if !object.is_dir() => match whence {
@@ -480,7 +501,7 @@ impl Filesystem for HfsPlusFilesystem {
                 return;
             }
         };
-        let cnid = Cnid(ino.0 as u32);
+        let cnid = inode_to_cnid(ino);
         match holder.volume.lookup_cnid(cnid) {
             Ok(Some(object)) => {
                 if object.is_dir() {
@@ -500,11 +521,11 @@ impl Filesystem for HfsPlusFilesystem {
     }
 
     fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        match self.lookup_cnid(Cnid(ino.0 as u32)) {
+        match self.lookup_cnid(inode_to_cnid(ino)) {
             Ok(Some(object)) if !object.is_dir() => {
                 let fh = self
                     .handles
-                    .insert_file(OpenFile::new_file(Cnid(ino.0 as u32)));
+                    .insert_file(OpenFile::new_file(inode_to_cnid(ino)));
                 reply.opened(FileHandle(fh), fuser::FopenFlags::empty());
             }
             Ok(Some(_)) => reply.error(Errno::EISDIR),
@@ -524,7 +545,7 @@ impl Filesystem for HfsPlusFilesystem {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyData,
     ) {
-        let cnid = Cnid(ino.0 as u32);
+        let cnid = inode_to_cnid(ino);
         match self.get_read_volume() {
             Ok(holder) => match holder.volume.lookup_cnid(cnid) {
                 Ok(Some(object)) => match holder.volume.read(&object, offset, size as usize) {
@@ -552,11 +573,11 @@ impl Filesystem for HfsPlusFilesystem {
     }
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
-        match self.lookup_cnid(Cnid(ino.0 as u32)) {
+        match self.lookup_cnid(inode_to_cnid(ino)) {
             Ok(Some(object)) if object.is_dir() => {
                 let cursor = DirCursor::start();
                 let fh = self.handles.insert_dir(OpenDir {
-                    cnid: Cnid(ino.0 as u32),
+                    cnid: inode_to_cnid(ino),
                     cursor,
                 });
                 reply.opened(FileHandle(fh), fuser::FopenFlags::empty());
@@ -571,36 +592,31 @@ impl Filesystem for HfsPlusFilesystem {
         &self,
         _req: &Request,
         ino: INodeNo,
-        fh: FileHandle,
+        _fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        let cnid = Cnid(ino.0 as u32);
-        let skip = offset as usize;
-
-        let cursor = self
-            .handles
-            .get_dir(fh.0)
-            .map(|h| h.cursor)
-            .unwrap_or_else(DirCursor::start);
-
-        match self.get_read_volume() {
-            Ok(holder) => match holder.volume.read_dir_plus(cnid, cursor, 0) {
-                Ok((entries, _next_cursor)) => {
-                    for (sent, entry) in (0_u64..).zip(entries.iter().skip(skip)) {
-                        let entry_ino = fuser::INodeNo(entry.cnid().0 as u64);
-                        let entry_type = entry_file_type(entry);
-                        let name_bytes = entry.name();
-                        let name = utf16_to_bytes(name_bytes);
-                        let os_name = std::ffi::OsStr::from_bytes(&name);
-                        if reply.add(entry_ino, sent, entry_type, os_name) {
-                            break;
-                        }
+        match self.list_dir(ino) {
+            Ok((_, entries)) => {
+                // The offset handed back with an entry is where the *next*
+                // call resumes, hence `index + 1`.
+                let dots =
+                    [".", ".."].map(|n| (ino, FileType::Directory, OsStr::new(n).to_owned()));
+                let children = entries.iter().map(|e| {
+                    (
+                        INodeNo(cnid_to_inode(e.cnid())),
+                        entry_file_type(e),
+                        OsStr::from_bytes(&utf16_to_bytes(e.name())).to_owned(),
+                    )
+                });
+                let all = dots.into_iter().chain(children);
+                for (index, (ino, kind, name)) in (0_u64..).zip(all).skip(offset as usize) {
+                    if reply.add(ino, index + 1, kind, &name) {
+                        break;
                     }
-                    reply.ok();
                 }
-                Err(e) => reply.error(fuse_errno(&e)),
-            },
+                reply.ok();
+            }
             Err(e) => reply.error(fuse_errno(&e)),
         }
     }
@@ -621,36 +637,22 @@ impl Filesystem for HfsPlusFilesystem {
         &self,
         _req: &Request,
         ino: INodeNo,
-        fh: FileHandle,
+        _fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectoryPlus,
     ) {
-        let cnid = Cnid(ino.0 as u32);
-        let skip = offset as usize;
-
-        let cursor = self
-            .handles
-            .get_dir(fh.0)
-            .map(|h| h.cursor)
-            .unwrap_or_else(DirCursor::start);
-
-        match self.get_read_volume() {
-            Ok(holder) => match holder.volume.read_dir_plus(cnid, cursor, 0) {
-                Ok((entries, _next_cursor)) => {
-                    for (sent, entry) in (0_u64..).zip(entries.iter().skip(skip)) {
-                        let entry_ino = fuser::INodeNo(entry.cnid().0 as u64);
-                        let attr = object_to_attr(entry, holder.volume(), self.expanded_times);
-                        let name_bytes = entry.name();
-                        let name = utf16_to_bytes(name_bytes);
-                        let os_name = std::ffi::OsStr::from_bytes(&name);
-                        if reply.add(entry_ino, sent, os_name, &TTL, &attr, Generation(0)) {
-                            break;
-                        }
+        match self.list_dir(ino) {
+            Ok((holder, entries)) => {
+                for (index, entry) in (1_u64..).zip(entries.iter()).skip(offset as usize) {
+                    let attr = object_to_attr(entry, holder.volume(), self.expanded_times);
+                    let name = utf16_to_bytes(entry.name());
+                    let name = OsStr::from_bytes(&name);
+                    if reply.add(attr.ino, index, name, &TTL, &attr, Generation(0)) {
+                        break;
                     }
-                    reply.ok();
                 }
-                Err(e) => reply.error(fuse_errno(&e)),
-            },
+                reply.ok();
+            }
             Err(e) => reply.error(fuse_errno(&e)),
         }
     }
@@ -686,11 +688,11 @@ impl Filesystem for HfsPlusFilesystem {
 
     fn create(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        mode: u32,
+        umask: u32,
         _flags: i32,
         reply: ReplyCreate,
     ) {
@@ -702,11 +704,17 @@ impl Filesystem for HfsPlusFilesystem {
             }
         };
 
-        let parent_cnid = Cnid(parent.0 as u32);
-        match self.with_writable(|wvol| wvol.create_file(parent_cnid.0, &utf16)) {
-            Ok(cnid) => {
+        let parent_cnid = inode_to_cnid(parent);
+        let mode = u32::from(S_IFREG) | (mode & !umask & 0o7777);
+        let made = self
+            .with_writable(|wvol| wvol.create_file(parent_cnid.0, &utf16))
+            .and_then(|cnid| {
+                let attr = self.finish_create(req, parent_cnid, cnid, Some(mode))?;
+                Ok((cnid, attr))
+            });
+        match made {
+            Ok((cnid, attr)) => {
                 let fh = self.handles.insert_file(OpenFile::new_file(Cnid(cnid)));
-                let attr = synthetic_file_attr(cnid);
                 reply.created(
                     &TTL,
                     &attr,
@@ -721,11 +729,11 @@ impl Filesystem for HfsPlusFilesystem {
 
     fn mkdir(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        _mode: u32,
-        _umask: u32,
+        mode: u32,
+        umask: u32,
         reply: ReplyEntry,
     ) {
         let utf16 = match name_to_utf16(name) {
@@ -736,10 +744,13 @@ impl Filesystem for HfsPlusFilesystem {
             }
         };
 
-        let parent_cnid = Cnid(parent.0 as u32);
-        match self.with_writable(|wvol| wvol.create_folder(parent_cnid.0, &utf16)) {
-            Ok(cnid) => {
-                let attr = synthetic_dir_attr(cnid);
+        let parent_cnid = inode_to_cnid(parent);
+        let mode = u32::from(S_IFDIR) | (mode & !umask & 0o7777);
+        let made = self
+            .with_writable(|wvol| wvol.create_folder(parent_cnid.0, &utf16))
+            .and_then(|cnid| self.finish_create(req, parent_cnid, cnid, Some(mode)));
+        match made {
+            Ok(attr) => {
                 reply.entry(&TTL, &attr, Generation(0));
             }
             Err(e) => reply.error(fuse_errno(&e)),
@@ -755,7 +766,7 @@ impl Filesystem for HfsPlusFilesystem {
             }
         };
 
-        let parent_cnid = Cnid(parent.0 as u32);
+        let parent_cnid = inode_to_cnid(parent);
         match self.with_writable(|wvol| wvol.remove(parent_cnid.0, &utf16)) {
             Ok(_) => reply.ok(),
             Err(e) => reply.error(fuse_errno(&e)),
@@ -771,7 +782,7 @@ impl Filesystem for HfsPlusFilesystem {
             }
         };
 
-        let parent_cnid = Cnid(parent.0 as u32);
+        let parent_cnid = inode_to_cnid(parent);
         match self.with_writable(|wvol| wvol.remove(parent_cnid.0, &utf16)) {
             Ok(_) => reply.ok(),
             Err(e) => reply.error(fuse_errno(&e)),
@@ -794,8 +805,8 @@ impl Filesystem for HfsPlusFilesystem {
             }
         };
 
-        let parent_cnid = newparent.0 as u32;
-        let target_cnid = ino.0 as u32;
+        let parent_cnid = inode_to_cnid(newparent).0;
+        let target_cnid = inode_to_cnid(ino).0;
         match self.with_writable(|wvol| wvol.create_hard_link(parent_cnid, &utf16, target_cnid)) {
             Ok(cnid) => {
                 self.invalidate_volume();
@@ -840,8 +851,8 @@ impl Filesystem for HfsPlusFilesystem {
             }
         };
 
-        let from_parent = Cnid(parent.0 as u32);
-        let to_parent = Cnid(newparent.0 as u32);
+        let from_parent = inode_to_cnid(parent);
+        let to_parent = inode_to_cnid(newparent);
         match self
             .with_writable(|wvol| wvol.rename(from_parent.0, &from_name, to_parent.0, &to_name))
         {
@@ -862,7 +873,7 @@ impl Filesystem for HfsPlusFilesystem {
         _lock_owner: Option<fuser::LockOwner>,
         reply: ReplyWrite,
     ) {
-        let cnid = ino.0 as u32;
+        let cnid = inode_to_cnid(ino).0;
         match self.read_modify_write(cnid, offset, data) {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(fuse_errno(&e)),
@@ -887,7 +898,7 @@ impl Filesystem for HfsPlusFilesystem {
         _flags: Option<fuser::BsdFileFlags>,
         reply: ReplyAttr,
     ) {
-        let cnid = ino.0 as u32;
+        let cnid = inode_to_cnid(ino).0;
 
         if let Some(new_size) = size {
             match self.with_writable(|wvol| wvol.truncate_file(cnid, new_size)) {
@@ -934,7 +945,10 @@ impl Filesystem for HfsPlusFilesystem {
                             .unwrap_or(0),
                     ),
                 }),
-                ctime: None,
+                ctime: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()
+                    .map(|d| d.as_secs() as i64),
                 birthtime: crtime.and_then(|t| {
                     t.duration_since(std::time::UNIX_EPOCH)
                         .ok()
@@ -967,7 +981,7 @@ impl Filesystem for HfsPlusFilesystem {
 
     fn symlink(
         &self,
-        _req: &Request,
+        req: &Request,
         parent: INodeNo,
         link_name: &OsStr,
         target: &std::path::Path,
@@ -981,12 +995,14 @@ impl Filesystem for HfsPlusFilesystem {
             }
         };
 
-        let parent_cnid = parent.0 as u32;
+        let parent_cnid = inode_to_cnid(parent).0;
         let target = target.to_string_lossy();
         let target_bytes = target.as_bytes();
-        match self.with_writable(|wvol| wvol.create_symlink(parent_cnid, &utf16, target_bytes)) {
-            Ok(cnid) => {
-                let attr = synthetic_file_attr(cnid);
+        let made = self
+            .with_writable(|wvol| wvol.create_symlink(parent_cnid, &utf16, target_bytes))
+            .and_then(|cnid| self.finish_create(req, Cnid(parent_cnid), cnid, None));
+        match made {
+            Ok(attr) => {
                 reply.entry(&TTL, &attr, Generation(0));
             }
             Err(e) => reply.error(fuse_errno(&e)),
@@ -1003,7 +1019,7 @@ impl Filesystem for HfsPlusFilesystem {
         _position: u32,
         reply: ReplyEmpty,
     ) {
-        let cnid = ino.0 as u32;
+        let cnid = inode_to_cnid(ino).0;
         let name_str = match std::str::from_utf8(name.as_bytes()) {
             Ok(s) => s,
             Err(_) => {
@@ -1028,7 +1044,7 @@ impl Filesystem for HfsPlusFilesystem {
     }
 
     fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        let cnid = ino.0 as u32;
+        let cnid = inode_to_cnid(ino).0;
         let name_str = match std::str::from_utf8(name.as_bytes()) {
             Ok(s) => s,
             Err(_) => {
@@ -1050,7 +1066,7 @@ impl Filesystem for HfsPlusFilesystem {
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
-        let cnid = Cnid(ino.0 as u32);
+        let cnid = inode_to_cnid(ino);
         let name_str = match std::str::from_utf8(name.as_bytes()) {
             Ok(s) => s,
             Err(_) => {
@@ -1094,7 +1110,7 @@ impl Filesystem for HfsPlusFilesystem {
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
-        let cnid = Cnid(ino.0 as u32);
+        let cnid = inode_to_cnid(ino);
         match self.get_read_volume() {
             Ok(holder) => match holder.volume.lookup_cnid(cnid) {
                 Ok(Some(object)) => match holder.volume.listxattr(&object) {
@@ -1185,7 +1201,7 @@ impl Filesystem for HfsPlusFilesystem {
         const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
         const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
 
-        let cnid = ino.0 as u32;
+        let cnid = inode_to_cnid(ino).0;
 
         if mode & FALLOC_FL_PUNCH_HOLE == FALLOC_FL_PUNCH_HOLE {
             // Requires KEEP_SIZE per POSIX.
@@ -1221,8 +1237,8 @@ impl Filesystem for HfsPlusFilesystem {
         _flags: CopyFileRangeFlags,
         reply: ReplyWrite,
     ) {
-        let cnid_in = Cnid(ino_in.0 as u32);
-        let cnid_out = Cnid(ino_out.0 as u32);
+        let cnid_in = inode_to_cnid(ino_in);
+        let cnid_out = inode_to_cnid(ino_out);
 
         // Read source data.
         let holder = match self.get_read_volume() {

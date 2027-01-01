@@ -30,8 +30,9 @@ A thin FUSE adapter over the `hfsplus` library, built on `fuser` 0.18.
 
 ## Inode numbers
 
-FUSE inode numbers are HFS+ Catalog Node IDs (CNIDs). The mapping is a plain
-identity cast (`cnid.0 as u64`). This is the filesystem's own stable identity:
+FUSE inode numbers are HFS+ Catalog Node IDs (CNIDs), except for the root:
+FUSE fixes it at inode 1, while the HFS+ root folder is CNID 2. See
+`cnid_to_inode` and `inode_to_cnid`. Otherwise the number is unchanged. This is the filesystem's own stable identity:
 it survives renames, and it is what the extents overflow B-tree and the
 attributes B-tree key on.
 
@@ -136,6 +137,9 @@ The adapter supports two modes:
 - **Writable** (default): `hfsplus-fuse <image> <mountpoint>`
 - **Read-only** (`-r`/`--readonly`): `hfsplus-fuse <image> <mountpoint> -r`
 
+Both modes set `default_permissions`, so the kernel enforces the on-disk mode
+and ownership. `--allow-other` lets users other than the mounter in.
+
 Read-only mounts use `-o ro`; writable mounts use `-o rw`. Both use
 `FSName("hfsplus")` for identification.
 
@@ -147,7 +151,8 @@ for unmounting) are handled in the test harness, not in the adapter.
 
 ## Known limitations
 
-- `ACCESS` always succeeds; full permission checking awaits writable semantics.
+- `ACCESS` always succeeds; permission checks are left to the kernel
+  (`default_permissions`).
 - `READDIR` fetches all entries in a single batch; large directories are not
   paginated yet.
 - `WRITE` uses a full read-modify-write cycle; sparse writes and large-file

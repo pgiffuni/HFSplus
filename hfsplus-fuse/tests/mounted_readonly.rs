@@ -91,8 +91,7 @@ where
         let _ = _child.kill();
         let _ = _child.wait();
         let _ = Command::new("fusermount").arg("-u").arg(&mp).status();
-        eprintln!("skipping: mount timed out");
-        return;
+        panic!("mount of {image_name} never became usable");
     }
 
     let result = std::panic::catch_unwind(|| check_fn(&mp));
@@ -106,7 +105,7 @@ where
 
 #[test]
 fn can_ls_root() {
-    with_mount("minimal-hfsplus", |mp| {
+    with_mount("basic-hfsplus", |mp| {
         let entries: Vec<String> = std::fs::read_dir(mp)
             .expect("readdir root")
             .filter_map(|e| e.ok())
@@ -118,7 +117,7 @@ fn can_ls_root() {
 
 #[test]
 fn can_cat_a_file() {
-    with_mount("minimal-hfsplus", |mp| {
+    with_mount("basic-hfsplus", |mp| {
         // Find any non-directory, non-empty regular file.
         let mut found_file = false;
         for entry in std::fs::read_dir(mp).expect("readdir root") {
@@ -139,7 +138,7 @@ fn can_cat_a_file() {
 fn can_stat_all_entries() {
     use std::os::unix::fs::MetadataExt;
 
-    with_mount("minimal-hfsplus", |mp| {
+    with_mount("basic-hfsplus", |mp| {
         for entry in std::fs::read_dir(mp).expect("readdir root") {
             let entry = entry.expect("readdir entry");
             let meta = std::fs::metadata(entry.path()).expect("stat");
@@ -151,7 +150,7 @@ fn can_stat_all_entries() {
 
 #[test]
 fn can_traverse_subdirectories() {
-    with_mount("minimal-hfsplus", |mp| {
+    with_mount("basic-hfsplus", |mp| {
         // If the image has subdirectories, traverse into them.
         let mut explored = 0;
         for entry in std::fs::read_dir(mp).expect("readdir root") {
@@ -168,7 +167,7 @@ fn can_traverse_subdirectories() {
 
 #[test]
 fn read_only_mount_rejects_writes() {
-    with_mount("minimal-hfsplus", |mp| {
+    with_mount("basic-hfsplus", |mp| {
         // Attempting to create a file in a read-only mount should fail.
         let test_file = mp.join("should-fail");
         let result = std::fs::write(&test_file, b"hello");
@@ -178,7 +177,7 @@ fn read_only_mount_rejects_writes() {
 
 #[test]
 fn can_read_symlink_target() {
-    with_mount("minimal-hfsplus", |mp| {
+    with_mount("basic-hfsplus", |mp| {
         // Find a symlink and verify readlink works.
         for entry in std::fs::read_dir(mp).expect("readdir root") {
             let entry = entry.expect("readdir entry");
@@ -189,5 +188,16 @@ fn can_read_symlink_target() {
                 assert!(!target.as_os_str().is_empty(), "symlink target is empty");
             }
         }
+    });
+}
+
+/// FUSE's root inode (1) must map to the HFS+ root folder (CNID 2).
+#[test]
+fn root_can_be_stated() {
+    with_mount("basic-hfsplus-8k", |mp| {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(mp).expect("stat root");
+        assert!(meta.is_dir());
+        assert_eq!(meta.ino(), 1);
     });
 }

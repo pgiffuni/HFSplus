@@ -6377,34 +6377,46 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         use crate::timestamp;
 
         let expanded = self.header.has_expanded_times();
-        let mut record = self.read_file_record(cnid)?;
 
-        if let Some(m) = changes.mode {
-            record.bsd_info.file_mode = m as u16;
-        }
-        if let Some(u) = changes.uid {
-            record.bsd_info.owner_id = u;
-        }
-        if let Some(g) = changes.gid {
-            record.bsd_info.group_id = g;
-        }
-        if let Some(t) = changes.atime {
-            record.access_date = timestamp::to_hfs_time(t, expanded);
-        }
-        if let Some(t) = changes.mtime {
-            record.content_mod_date = timestamp::to_hfs_time(t, expanded);
-        }
-        if let Some(t) = changes.ctime {
-            record.attribute_mod_date = timestamp::to_hfs_time(t, expanded);
-        }
-        if let Some(t) = changes.birthtime {
-            record.create_date = timestamp::to_hfs_time(t, expanded);
-        }
-        if let Some(fi) = changes.finder_info {
-            record.finder_info = fi;
+        // Files and folders share these field names but not a record layout.
+        macro_rules! apply {
+            ($record:ident) => {{
+                if let Some(m) = changes.mode {
+                    $record.bsd_info.file_mode = m as u16;
+                }
+                if let Some(u) = changes.uid {
+                    $record.bsd_info.owner_id = u;
+                }
+                if let Some(g) = changes.gid {
+                    $record.bsd_info.group_id = g;
+                }
+                if let Some(t) = changes.atime {
+                    $record.access_date = timestamp::to_hfs_time(t, expanded);
+                }
+                if let Some(t) = changes.mtime {
+                    $record.content_mod_date = timestamp::to_hfs_time(t, expanded);
+                }
+                if let Some(t) = changes.ctime {
+                    $record.attribute_mod_date = timestamp::to_hfs_time(t, expanded);
+                }
+                if let Some(t) = changes.birthtime {
+                    $record.create_date = timestamp::to_hfs_time(t, expanded);
+                }
+                if let Some(fi) = changes.finder_info {
+                    $record.finder_info = fi;
+                }
+            }};
         }
 
-        self.replace_catalog_record(cnid, &record)
+        if self.catalog_record_type(cnid)? == crate::catalog::record::K_HFS_PLUS_FOLDER_RECORD {
+            let mut record = self.read_folder_record(cnid)?;
+            apply!(record);
+            self.replace_catalog_body(cnid, &record.to_bytes())
+        } else {
+            let mut record = self.read_file_record(cnid)?;
+            apply!(record);
+            self.replace_catalog_record(cnid, &record)
+        }
     }
 
     /// Zero the logical byte range `[start, end)` of `record`'s data fork by

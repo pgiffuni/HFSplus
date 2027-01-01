@@ -52,7 +52,7 @@ pub mod handles;
 
 pub use attr::{
     cnid_to_inode, dir_attrs_to_file_attr, file_attrs_to_file_attr, hfs_time_to_systemtime,
-    times_to_fileattr,
+    inode_to_cnid, times_to_fileattr,
 };
 pub use error::errno_of;
 pub use filesystem::{HfsPlusFilesystem, VolumeHolder};

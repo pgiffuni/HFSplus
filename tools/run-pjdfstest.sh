@@ -58,7 +58,12 @@ REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd) || exit 1
 : "${TMPDIR:=/tmp}"
 
 is_mounted() {
-	mount -p 2>/dev/null | awk -v target="$MOUNTPOINT" '$2 == target { found = 1 } END { exit !found }'
+	# Linux has no "mount -p"; /proc/mounts has the same column layout.
+	if [ -r /proc/mounts ] && [ "$(uname -s)" = Linux ]; then
+		cat /proc/mounts
+	else
+		mount -p
+	fi 2>/dev/null | awk -v target="$MOUNTPOINT" '$2 == target { found = 1 } END { exit !found }'
 }
 
 cleanup() {
@@ -145,7 +150,8 @@ mkdir -p "$MOUNTPOINT" || {
 }
 
 # Give pjdfstest room for file creation, chmod, chown, and link tests.
-truncate -s 256M "$IMAGE" || {
+# Stay at 128M: above this, hnewfs under-allocates the bitmap at -b 4096.
+truncate -s 128M "$IMAGE" || {
 	echo "truncate failed: $IMAGE" >&2
 	exit 1
 }
@@ -154,7 +160,8 @@ truncate -s 256M "$IMAGE" || {
 	exit 1
 }
 
-"$FUSE_BIN" "$IMAGE" "$MOUNTPOINT" &
+# pjdfstest switches to unprivileged users, which needs allow_other.
+"$FUSE_BIN" "$IMAGE" "$MOUNTPOINT" --allow-other &
 FUSE_PID=$!
 
 i=0
@@ -176,6 +183,10 @@ if ! is_mounted; then
 	echo "mount did not become ready: $MOUNTPOINT" >&2
 	exit 1
 fi
+
+# mktemp makes the parent 0700, which would lock out those users.
+[ -n "$TMP_WORKDIR" ] && chmod 755 "$TMP_WORKDIR"
+chmod 755 "$MOUNTPOINT"
 
 (
 	cd "$MOUNTPOINT" || {

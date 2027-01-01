@@ -8,6 +8,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use hfsplus::catalog::cnid::ROOT_FOLDER_ID;
 use hfsplus::catalog::record::{S_IFDIR, S_IFLNK, S_IFREG};
 use hfsplus::catalog::Cnid;
 use hfsplus::timestamp::to_bsd_time;
@@ -45,13 +46,20 @@ pub fn times_to_fileattr(
 
 /// Compute the POSIX mode for a directory.
 fn dir_mode(dir: &DirAttrs) -> u32 {
-    let perms = u32::from(dir.bsd_info.file_mode);
+    // A zero mode means the BSD fields were never set (TN1150).
+    let perms = match dir.bsd_info.file_mode {
+        0 => 0o755,
+        m => u32::from(m),
+    };
     perms | (S_IFDIR as u32)
 }
 
 /// Compute the POSIX mode for a file.
 fn file_mode(file: &FileAttrs) -> u32 {
-    let perms = u32::from(file.bsd_info.file_mode);
+    let perms = match file.bsd_info.file_mode {
+        0 => 0o644,
+        m => u32::from(m),
+    };
     let type_bits: u32 = if file.record.is_symlink() {
         S_IFLNK as u32
     } else {
@@ -67,7 +75,7 @@ pub fn dir_attrs_to_file_attr(dir: &DirAttrs, expanded: bool) -> fuser::FileAttr
     let (atime, mtime, ctime, crtime) = times_to_fileattr(&dir.times, expanded);
 
     fuser::FileAttr {
-        ino: fuser::INodeNo(dir.cnid.0 as u64),
+        ino: fuser::INodeNo(cnid_to_inode(dir.cnid)),
         size: 0,
         blocks: 0,
         atime,
@@ -128,8 +136,22 @@ pub fn file_attrs_to_file_attr<D: hfsplus::blockdev::BlockDevice + ?Sized>(
 
 /// Convert an `hfsplus::Cnid` to a FUSE inode number.
 ///
-/// Per the FUSE architecture doc, FUSE inode numbers are HFS+ Catalog Node IDs
-/// (CNIDs). This is a thin identity conversion.
+/// FUSE fixes the root inode at 1, while the HFS+ root folder is CNID 2.
+/// CNID 1 (the root's parent) is never a real object, so only the root needs
+/// translating; every other CNID is used unchanged.
 pub fn cnid_to_inode(cnid: Cnid) -> u64 {
-    cnid.0 as u64
+    if cnid == ROOT_FOLDER_ID {
+        fuser::INodeNo::ROOT.0
+    } else {
+        u64::from(cnid.0)
+    }
+}
+
+/// Convert a FUSE inode number back to a CNID; the inverse of [`cnid_to_inode`].
+pub fn inode_to_cnid(ino: fuser::INodeNo) -> Cnid {
+    if ino == fuser::INodeNo::ROOT {
+        ROOT_FOLDER_ID
+    } else {
+        Cnid(ino.0 as u32)
+    }
 }
