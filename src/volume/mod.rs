@@ -3756,9 +3756,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         pre_parent: Option<u32>,
         tree_depth: u16,
     ) -> Result<()> {
-        use crate::btree::header::{
-            free_node, FREE_NODES_OFFSET, LAST_LEAF_OFFSET, ROOT_NODE_OFFSET, TREE_DEPTH_OFFSET,
-        };
+        use crate::btree::header::{LAST_LEAF_OFFSET, ROOT_NODE_OFFSET, TREE_DEPTH_OFFSET};
 
         let f_link = {
             let leaf = self.read_catalog_node(leaf_num)?;
@@ -3818,13 +3816,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         }
 
         // Free the node: update the bitmap and freeNodes.
-        let mut free_nodes = self.btree_header_u32(FREE_NODES_OFFSET)?;
-        {
-            let mut header = self.read_catalog_node(0)?;
-            free_node(&mut header, &mut free_nodes, leaf_num)?;
-            self.write_catalog_node(0, &header)?;
-        }
-        self.write_btree_header_u32(FREE_NODES_OFFSET, free_nodes)?;
+        self.release_catalog_node(leaf_num)?;
 
         // The parent index node still references `leaf_num`. At depth 2 the root
         // is rebuilt from the chain (which no longer includes `leaf_num`), so
@@ -3859,6 +3851,20 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         let _ = ROOT_NODE_OFFSET;
         let _ = TREE_DEPTH_OFFSET;
         Ok(())
+    }
+
+    /// Return an unlinked catalog node to the free list. Unused nodes must be
+    /// all zeroes, which `fsck.hfsplus` verifies.
+    fn release_catalog_node(&mut self, node_num: u32) -> Result<()> {
+        use crate::btree::header::{free_node, FREE_NODES_OFFSET};
+
+        let zeroes = vec![0u8; self.catalog_node_size()?];
+        self.write_catalog_node(node_num, &zeroes)?;
+        let mut free_nodes = self.btree_header_u32(FREE_NODES_OFFSET)?;
+        let mut header = self.read_catalog_node(0)?;
+        free_node(&mut header, &mut free_nodes, node_num)?;
+        self.write_catalog_node(0, &header)?;
+        self.write_btree_header_u32(FREE_NODES_OFFSET, free_nodes)
     }
 
     /// Remove the index record in `node_num` that points at `child_num`.
@@ -3910,8 +3916,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// empty volume is in, so a subsequent insert will split and rebuild.
     fn shrink_index_chain(&mut self, empty_node: u32) -> Result<()> {
         use crate::btree::header::{
-            free_node, FIRST_LEAF_OFFSET, FREE_NODES_OFFSET, LAST_LEAF_OFFSET, ROOT_NODE_OFFSET,
-            TREE_DEPTH_OFFSET,
+            FIRST_LEAF_OFFSET, LAST_LEAF_OFFSET, ROOT_NODE_OFFSET, TREE_DEPTH_OFFSET,
         };
 
         let root_node = self.btree_header_u32(ROOT_NODE_OFFSET)?;
@@ -3933,14 +3938,23 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         // is now empty.
         self.remove_index_child(root_node, empty_node)?;
 
-        // Free the empty index node.
-        let mut free_nodes = self.btree_header_u32(FREE_NODES_OFFSET)?;
-        {
-            let mut header = self.read_catalog_node(0)?;
-            free_node(&mut header, &mut free_nodes, empty_node)?;
-            self.write_catalog_node(0, &header)?;
+        // Take it out of its level's chain before it goes back to the map.
+        let node = self.read_catalog_node(empty_node)?;
+        for (neighbour, at, link) in [
+            (&node[0..4], 4, &node[4..8]), // successor's bLink
+            (&node[4..8], 0, &node[0..4]), // predecessor's fLink
+        ] {
+            let neighbour =
+                u32::from_be_bytes([neighbour[0], neighbour[1], neighbour[2], neighbour[3]]);
+            if neighbour != 0 {
+                let mut other = self.read_catalog_node(neighbour)?;
+                other[at..at + 4].copy_from_slice(link);
+                self.write_catalog_node(neighbour, &other)?;
+            }
         }
-        self.write_btree_header_u32(FREE_NODES_OFFSET, free_nodes)?;
+
+        // Free the empty index node.
+        self.release_catalog_node(empty_node)?;
 
         // Check if the root is now empty.
         let root = self.read_catalog_node(root_node)?;
