@@ -528,6 +528,13 @@ impl<'a, D: BlockDevice + ?Sized> Journal<'a, D> {
         };
         header.validate(self.info.size)?;
 
+        // An empty journal. Apple's `replay_journal` returns here too, before
+        // looking past `end`: what lies there is consumed transactions, and in
+        // a ring that has wrapped it need not even parse.
+        if header.start == header.end {
+            return Ok(());
+        }
+
         let blhdr_size = u64::from(header.blhdr_size);
         let mut offset = header.start;
         let mut guard = 0u32;
@@ -1606,7 +1613,13 @@ pub fn commit_transaction<D: BlockDeviceMut + ?Sized>(
     device.sync()?;
 
     // Step 5: advance the header cursor in memory.
-    header.end = (header.end + image.len() as u64) % header.size;
+    // The ring is the space after the header, so wrapping skips over it.
+    let end = header.end + image.len() as u64;
+    header.end = if end < header.size {
+        end
+    } else {
+        end - header.size + u64::from(header.jhdr_size)
+    };
     header.sequence_num = sequence_num;
 
     // Step 6: write the header. `updating_start = false` because we are
@@ -1807,17 +1820,13 @@ pub fn encode_transaction(
 
 /// In-memory buffer for one journal transaction.
 ///
-/// This is the userspace port of Apple's `block_list_header_in_memory`: a
-/// block-list header paired with a buffer that holds each dirty block's
-/// *before-image*. When a block is dirtied it is **copied into this buffer**
-/// before the home block is modified, so the journal always carries the
-/// original contents for replay. At commit time the assembled buffer is written
-/// to the journal in [`encode_transaction`], and only then -- never before.
+/// This is the userspace port of Apple's `block_list_header_in_memory`: the
+/// set of blocks a transaction dirtied, with the bytes replay will write back.
+/// A block is entered when it is first dirtied; [`TransactionBuffer::refresh`]
+/// then takes its final contents just before the commit.
 ///
 /// Mining reference: `core/hfs_journal.h` `block_list_header_in_memory` and
-/// `core/hfs_journal.c` `journal_modify_block_end` copies the block buffer
-/// into `blhdrim->buffers[tbuffer_offset]` before the caller mutates the home
-/// block.
+/// `core/hfs_journal.c` `journal_modify_block_end`.
 #[derive(Debug, Default)]
 pub struct TransactionBuffer {
     /// The dirty blocks accumulated so far, each carrying its new contents.
@@ -1862,12 +1871,12 @@ impl TransactionBuffer {
         lists * blhdr_size + data
     }
 
-    /// Record a block that was copied into the transaction before mutation.
+    /// Enter a block into the transaction.
     ///
     /// `bnum` is the block number in the journal's `jhdr_size` units, which on
     /// every volume Apple writes today is the same as the volume block number.
-    /// `data` is the *before-image* of the block: the contents the journal will
-    /// replay if the system crashes before the home block is updated.
+    /// `data` is what replay will write to it. The writer calls
+    /// [`Self::refresh`] before committing so that this is the new contents.
     pub fn record_write(&mut self, bnum: u64, data: Vec<u8>) {
         self.writes.push(RecordedWrite { bnum, data });
     }
@@ -1886,6 +1895,21 @@ impl TransactionBuffer {
         });
         // Overwrite bnum with the sentinel so replay skips it.
         self.writes.last_mut().unwrap().bnum = KILLED_BNUM;
+    }
+
+    /// Replace each recorded block's contents with what `read` returns for it.
+    ///
+    /// Replay writes the journalled bytes over the home block, so at commit they
+    /// have to be the block's *new* contents. Apple copies the buffer in
+    /// `journal_modify_block_end`, after the caller has changed it.
+    pub(crate) fn refresh(
+        &mut self,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<()> {
+        for write in self.writes.iter_mut().filter(|w| w.bnum != KILLED_BNUM) {
+            read(write.bnum, &mut write.data)?;
+        }
+        Ok(())
     }
 
     /// The number of block entries accumulated.
@@ -2234,8 +2258,9 @@ mod transaction_tests {
 
         commit_transaction(&mut dev, &info, &mut header, &tx, blhdr_size, true, 0).expect("commit");
 
-        // end wrapped: (7936 + 768) % 8192 = 512
-        assert_eq!(header.end, 512, "wrapped past the end of the journal");
+        // 256 bytes fit before the end; the other 512 follow the header, so the
+        // next transaction starts at 512 + 512.
+        assert_eq!(header.end, 1024, "wrapped past the end of the journal");
     }
 
     #[test]

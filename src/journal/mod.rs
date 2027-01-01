@@ -26,10 +26,9 @@
 //! the port of `end_transaction` + `write_journal_header` from `core/hfs_journal.c`,
 //! and it is built in three layers:
 //!
-//! - [`TransactionBuffer`] holds dirty block before-images in memory, porting
-//!   Apple's `block_list_header_in_memory` buffers — a block is copied into the
-//!   buffer before the home block is mutated, so the journal always carries the
-//!   original contents for replay.
+//! - [`TransactionBuffer`] holds the dirtied blocks in memory, porting Apple's
+//!   `block_list_header_in_memory` buffers. Their new contents are taken just
+//!   before the commit, which is what replay writes back.
 //! - [`commit_transaction`] encodes the buffer, writes the block data to the
 //!   journal ring (wrapping at `size`), syncs, advances `end`, bumps
 //!   `sequence_num`, then writes the header — the barrier ordering that makes a
@@ -40,11 +39,13 @@
 //! The commit path is wired in and called by every mutating write path in
 //! [`crate::volume::WritableVolume`]. Each public mutation method begins a
 //! journal transaction, routes all disk writes through the volume's internal
-//! `journal_write` method (which records before-images in the
-//! [`TransactionBuffer`] before mutating home blocks), and commits via the
-//! internal `end_transaction` method → [`commit_transaction`]. On failure the
-//! transaction is abandoned without advancing the journal header, so
-//! uncommitted writes are invisible to replay.
+//! `journal_write` method (which enters the block in the
+//! [`TransactionBuffer`] and writes it home), and commits via the internal
+//! `end_transaction` method → [`commit_transaction`]. The home blocks are then
+//! synced and the entry released, so the ring does not fill.
+//!
+//! This ordering is not write-ahead: a crash in the middle of an operation can
+//! leave the volume needing `fsck`, journal or not.
 //!
 //! A journaled volume can be opened for writing: [`crate::volume::WritableVolume`]
 //! reads the journal info block and header during [`open`](crate::volume::WritableVolume::open)

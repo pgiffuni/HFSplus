@@ -871,9 +871,9 @@ pub struct FileMetadataChanges {
 /// header validation, then journal detection, then journal replay -- and then
 /// stops. Anything that changes the volume has to be asked for by name. On a
 /// journaled volume, each such mutation is wrapped in a journal transaction:
-/// before-images are recorded before the home blocks are modified, and committed
-/// to the journal ring at the end of the operation, so that a crash mid-write
-/// is recoverable by replay.
+/// the blocks it dirties are committed to the journal ring when the operation
+/// ends. Home blocks are written as the operation runs, so this does not yet
+/// protect against a crash in the middle of one.
 ///
 /// # Why a separate type at all
 ///
@@ -922,8 +922,8 @@ pub struct FileMetadataChanges {
 /// # Journal transaction coverage
 ///
 /// Every public mutation method opens a journal transaction, performs its
-/// writes through the internal `journal_write` method (which records a
-/// before-image before modifying a home block), and commits or abandons the
+/// writes through the internal `journal_write` method (which enters each block
+/// in the transaction), and commits or abandons the
 /// transaction when the inner work returns. The coverage table below lists
 /// each mutation, the disk structures it can change, and the transaction
 /// boundary that protects them.
@@ -980,7 +980,7 @@ pub struct WritableVolume<'d, D: ?Sized> {
 ///
 /// The info block locates the journal on the device; the header tracks the
 /// ring's cursors and sequence number. An active transaction buffer, if present,
-/// accumulates before-images for the in-flight commit. The header is `None` when
+/// accumulates the blocks of the in-flight commit. The header is `None` when
 /// the journal has never been written to (`kJIJournalNeedInitMask`): it is
 /// initialised lazily on the first commit.
 struct JournalState {
@@ -1139,12 +1139,10 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         self.journal.is_some()
     }
 
-    /// Record a block's before-image in the current transaction, then write.
+    /// Enter the blocks into the current transaction, then write.
     ///
-    /// On a journalled volume this is the only path to disk: the block's current
-    /// contents are copied into the transaction buffer before the new bytes go
-    /// out, so a crash before commit leaves the journal holding a before-image
-    /// that replay can apply or that the home write can make durable.
+    /// Their contents are read back at commit time, once the whole operation has
+    /// had its say.
     ///
     /// On a non-journaled volume this is a plain write.
     fn journal_write(&mut self, offset: u64, data: &[u8]) -> Result<()> {
@@ -1155,10 +1153,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
             let blk = u64::from(self.header.block_size);
             let blk_sz = usize::try_from(blk).map_err(|_| Error::overflow("block size"))?;
             // A single write can span several blocks (e.g. an 8 KiB B-tree node
-            // on a 4 KiB block volume). Each block must get its own before-image
-            // record so that replay restores the full original contents; recording
-            // only the first block's before-image would leave the second block
-            // with the post-crash data and the journal unable to undo it.
+            // on a 4 KiB block volume), and each block needs its own entry.
             let end = offset
                 .checked_add(data.len() as u64)
                 .ok_or(Error::overflow("journal write range"))?;
@@ -1167,9 +1162,8 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
                 let block_start = pos / blk * blk;
                 let block_num = block_start / blk;
                 if !tx.writes().iter().any(|w| w.bnum == block_num) {
-                    let mut before = vec![0u8; blk_sz];
-                    self.device.read_at(block_start, &mut before)?;
-                    tx.record_write(block_num, before);
+                    // Sized here, filled by `refresh` at commit.
+                    tx.record_write(block_num, vec![0u8; blk_sz]);
                 }
                 // Advance to the next block boundary, or to `end` if sooner.
                 let next = (block_start + blk).min(end);
@@ -1183,7 +1177,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     ///
     /// On a non-journaled volume this is a no-op: writes go straight to disk.
     /// On a journaled volume it starts an empty [`TransactionBuffer`] that
-    /// [`journal_write`](Self::journal_write) fills with before-images, closed
+    /// [`journal_write`](Self::journal_write) fills, closed
     /// by [`end_transaction`](Self::end_transaction).
     fn begin_transaction(&mut self) -> Result<()> {
         if let Some(jnl) = &mut self.journal {
@@ -1219,15 +1213,14 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// Commit the current journal transaction, if one is open.
     ///
     /// On a non-journaled volume this is a no-op -- there is nothing to commit
-    /// because the writes were direct. On a journaled volume the accumulated
-    /// before-images are flushed to the journal ring and the header's `end`
-    /// cursor and `sequence_num` advance, making the transaction durable and
-    /// replayable.
+    /// because the writes were direct. On a journaled volume the dirtied blocks
+    /// are committed to the journal ring; see
+    /// [`commit_and_release`](Self::commit_and_release).
     fn end_transaction(&mut self) -> Result<()> {
         let Some(mut jnl) = self.journal.take() else {
             return Ok(());
         };
-        let Some(tx) = jnl.tx.take() else {
+        let Some(mut tx) = jnl.tx.take() else {
             self.journal = Some(jnl);
             return Ok(());
         };
@@ -1252,21 +1245,52 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
                 self.journal_write(info_at, &flags.to_be_bytes())?;
             }
             let header = jnl.header.as_mut().expect("header was just initialised");
-            let blhdr_size = header.blhdr_size;
-            commit_transaction(
-                self.device,
-                &jnl.info,
-                header,
-                &tx,
-                blhdr_size,
-                /* check_blocks */ true,
-                /* pending */ 0,
-            )
+            self.commit_and_release(&jnl.info, header, &mut tx)
         } else {
             Ok(())
         };
         self.journal = Some(jnl);
         result
+    }
+
+    /// Write `tx` to the journal and, if nothing older is waiting there, mark it
+    /// consumed.
+    ///
+    /// The home blocks are written as the operation runs, so once they are
+    /// synced the journal entry has nothing left to do. Leaving it in place
+    /// would fill the ring, after which every write fails with `ENOSPC`.
+    ///
+    /// Transactions already pending when this one starts were written by another
+    /// implementation and have not been replayed, so `start` is left where it is
+    /// rather than discarding them.
+    fn commit_and_release(
+        &mut self,
+        info: &JournalInfoBlock,
+        header: &mut JournalHeader,
+        tx: &mut TransactionBuffer,
+    ) -> Result<()> {
+        let block_size = u64::from(self.header.block_size);
+        let device = &*self.device;
+        tx.refresh(|block, data| device.read_at(block * block_size, data))?;
+
+        let was_empty = header.start == header.end;
+        let blhdr_size = header.blhdr_size;
+        commit_transaction(
+            self.device,
+            info,
+            header,
+            tx,
+            blhdr_size,
+            /* check_blocks */ true,
+            /* pending */ 0,
+        )?;
+        if was_empty {
+            // The home blocks must be durable before the journal forgets them.
+            self.device.sync()?;
+            header.start = header.end;
+            crate::journal::replay::write_journal_header(self.device, info, header)?;
+        }
+        Ok(())
     }
 
     /// Build a fresh journal header for an uninitialized journal.
@@ -2071,7 +2095,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         // Old bytes of the inode record and thread, for in-transaction rollback.
         let mut inode_old_bytes: Option<(Vec<u8>, Vec<u8>)> = None;
         // Old bytes of any link records whose chain pointers were rewritten,
-        // for in-transaction rollback. The journal has before-images too, but
+        // for in-transaction rollback. The journal cannot undo anything, so
         // manual rollback makes the in-memory state consistent within the
         // transaction (matching `create_hard_link_inner`'s `undo` pattern).
         let mut link_old_bytes: Vec<(u32, Vec<u8>)> = Vec::new();

@@ -3246,8 +3246,8 @@ fn a_journaled_write_advances_the_journal_sequence() {
         header.end,
     );
     assert!(
-        !journal.is_clean(),
-        "a committed write leaves the journal dirty (start != end)"
+        journal.is_clean(),
+        "the home blocks are synced, so nothing is left to replay"
     );
 }
 
@@ -6663,4 +6663,45 @@ fn reading_a_content_protected_file_returns_unsupported() {
         err_str.contains("content protection"),
         "error must mention content protection, got: {err_str}"
     );
+}
+
+/// The journal is a ring. Unless finished transactions are released, a small one
+/// fills after a few dozen operations and every later write fails with `ENOSPC`.
+#[test]
+fn a_small_journal_does_not_fill_up() {
+    let total = 16 * 1024 * 1024u64;
+    let img = std::env::temp_dir().join(format!("smalljournal-{}.img", unique()));
+    std::fs::File::create(&img).unwrap().set_len(total).unwrap();
+    let mut dev = FileDevice::open_writable(&img).unwrap();
+    hfsplus::format::writer::format_volume(
+        &mut dev,
+        "J",
+        total,
+        4096,
+        4096,
+        false,
+        true,
+        Some(128 * 1024),
+        0,
+        0,
+        0o022,
+    )
+    .expect("format");
+
+    {
+        let mut volume = WritableVolume::open(&mut dev).expect("open");
+        for i in 0..200 {
+            let name: Vec<u16> = format!("file-{i}").encode_utf16().collect();
+            volume
+                .create_file(2, &name)
+                .unwrap_or_else(|e| panic!("create {i}: {e}"));
+        }
+    }
+
+    let header = hfsplus::format::volume_header::VolumeHeader::read_from(&dev).expect("header");
+    let journal = hfsplus::journal::Journal::open(&dev, header.journal_info_block, 4096)
+        .expect("journal")
+        .expect("journaled");
+    assert!(journal.is_clean(), "nothing may be left to replay");
+    let _ = std::fs::remove_file(&img);
 }
