@@ -1384,7 +1384,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         let owned = record.data_fork.total_blocks as usize;
         let capacity = owned * block_size as usize;
         if data.len() > capacity {
-            let needed = (data.len() + block_size as usize - 1) / block_size as usize;
+            let needed = data.len().div_ceil(block_size as usize);
             let extra = needed - owned;
             self.grow_fork(cnid, &mut record, extra)?;
         }
@@ -1445,7 +1445,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
 
         self.release_resource_fork_blocks(&mut record, cnid)?;
 
-        let needed = (data.len() + block_size as usize - 1) / block_size as usize;
+        let needed = data.len().div_ceil(block_size as usize);
         if needed > 0 {
             self.grow_resource_fork(cnid, &mut record, needed)?;
         }
@@ -5090,15 +5090,15 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         if bytes_to_add < clump {
             bytes_to_add = clump;
         }
-        // `div_ceil` is 1.73 and this crate is 1.70.
-        bytes_to_add = (bytes_to_add + node_size - 1) / node_size * node_size;
+        // Round up to a whole number of catalog nodes.
+        bytes_to_add = bytes_to_add.div_ceil(node_size) * node_size;
 
         // Blocks needed: bytes_to_add is in file bytes, block_size is the
         // allocation-block size, so dividing by block_size -- not node_size --
         // gives the allocation-block count. When node_size equals block_size the
         // two are interchangeable; when they differ (e.g. 1 KiB nodes in 4 KiB
         // blocks) the old code over-allocated by a factor of block_size / node_size.
-        let blocks_needed = u32::try_from((bytes_to_add + block_size - 1) / block_size)
+        let blocks_needed = u32::try_from(bytes_to_add.div_ceil(block_size))
             .map_err(|_| Error::overflow("catalog fork block count"))?;
 
         let mut map = self.load_allocation_map()?;
@@ -6131,7 +6131,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         // POSIX ftruncate allows growing; the extended region is zero-filled.
         if new_len > record.data_fork.logical_size {
             let current_blocks = record.data_fork.total_blocks as usize;
-            let needed = (new_len as usize + block_size as usize - 1) / block_size as usize;
+            let needed = (new_len as usize).div_ceil(block_size as usize);
             let extra = needed.saturating_sub(current_blocks);
             if extra > 0 {
                 self.grow_fork(cnid, &mut record, extra)?;
@@ -6145,7 +6145,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
             record.data_fork.logical_size = new_len;
         } else {
             // Shrinking the file: release blocks past the new length.
-            let keep = (new_len as usize + block_size as usize - 1) / block_size as usize;
+            let keep = (new_len as usize).div_ceil(block_size as usize);
 
             // A request that both keeps every block *and* does not shorten the
             // file changes nothing at all, so it is refused rather than answered

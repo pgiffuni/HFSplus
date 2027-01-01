@@ -218,14 +218,10 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 pub fn now_hfs(expanded: bool) -> std::io::Result<u32> {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?
+        .map_err(std::io::Error::other)?
         .as_secs();
-    let secs = i64::try_from(secs).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "the clock is past year 292 billion",
-        )
-    })?;
+    let secs = i64::try_from(secs)
+        .map_err(|_| std::io::Error::other("the clock is past year 292 billion"))?;
     Ok(to_hfs_time(secs, expanded))
 }
 

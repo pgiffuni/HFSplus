@@ -1672,7 +1672,7 @@ fn lzfse_encode_block(
     // --- Build encoder frequency tables ---
 
     // Pad literals to a multiple of 4 for the 4-stream FSE encoding.
-    let mut padded_literals = Vec::with_capacity(((n_literals as usize + 3) / 4) * 4);
+    let mut padded_literals = Vec::with_capacity(n_literals.div_ceil(4) as usize * 4);
     padded_literals.extend_from_slice(literals);
     while (padded_literals.len() & 3) != 0 {
         padded_literals.push(0);

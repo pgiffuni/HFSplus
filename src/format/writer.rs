@@ -225,7 +225,11 @@ fn compute_layout(
     // allocation bitmap begins at the first block past it.
     let next_allocation = reserved_blocks(block_size).0;
     // One bit per allocation block, rounded up to whole blocks.
-    let alloc_blocks = ((total_blocks.saturating_add(7) / 8 + block_size - 1) / block_size).max(1);
+    let alloc_blocks = total_blocks
+        .saturating_add(7)
+        .div_ceil(8)
+        .div_ceil(block_size)
+        .max(1);
     let alloc_start = next_allocation;
 
     // B-tree node counts: newfs_hfs allocates a minimum of 8 nodes per tree.
@@ -382,8 +386,8 @@ fn build_volume_header(
 /// occupy the first 1536 bytes, the alternate header and its padding the last
 /// 1024.
 fn reserved_blocks(block_size: u32) -> (u32, u32) {
-    let head = (VOLUME_HEADER_OFFSET as u32 + 512 + block_size - 1) / block_size;
-    (head, (1024 + block_size - 1) / block_size)
+    let head = (VOLUME_HEADER_OFFSET as u32 + 512).div_ceil(block_size);
+    (head, 1024u32.div_ceil(block_size))
 }
 
 /// Write the allocation bitmap: bit set = allocated.

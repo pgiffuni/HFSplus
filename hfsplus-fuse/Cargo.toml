@@ -11,7 +11,7 @@ publish = false
 hfsplus = { path = "..", version = "0.1" }
 
 # fuser is MIT licensed; it is the only third-party dependency in the adapter.
-fuser = "0.18"
+fuser = "0.23"
 
 [dev-dependencies]
 libc = "0.2"

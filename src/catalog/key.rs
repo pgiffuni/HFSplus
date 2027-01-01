@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn max_name_length_is_255_code_units() {
         // HFSUniStr255's length field is a u16 but Apple caps it at 255 units.
-        let units: Vec<u16> = std::iter::repeat(0x41).take(255).collect();
+        let units: Vec<u16> = std::iter::repeat_n(0x41, 255).collect();
         let key = CatalogKey::for_child(Cnid(16), &units);
         assert_eq!(key.key_length, 4 + 2 + 510);
         assert_eq!(key.key_length, 516);

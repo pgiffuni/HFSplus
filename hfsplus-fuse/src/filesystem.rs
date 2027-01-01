@@ -23,8 +23,10 @@ use std::time::Duration;
 
 use fuser::Errno;
 use fuser::{AccessFlags, FileHandle, INodeNo, OpenFlags, Request};
-use fuser::{CopyFileRangeFlags, ReplyBmap};
-use fuser::{FileType, Filesystem, Generation};
+use fuser::{
+    CopyFileRangeFlags, FileType, Filesystem, Generation, Mode, Owner, ReplyBmap,
+    ReplyCopyFileRange, SecurityContext, SetAttr, Whence,
+};
 use fuser::{
     ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry,
     ReplyLseek, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr,
@@ -32,7 +34,9 @@ use fuser::{
 
 use hfsplus::blockdev::FileDevice;
 use hfsplus::catalog::lookup::DirCursor;
-use hfsplus::catalog::record::{S_IFDIR, S_IFMT, S_IFREG};
+use hfsplus::catalog::record::{
+    S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
+};
 use hfsplus::catalog::Cnid;
 use hfsplus::volume::{
     Object, Volume, WritableVolume, DIR_HARDLINKS_FOLDER, FILE_HARDLINKS_FOLDER,
@@ -338,13 +342,13 @@ impl HfsPlusFilesystem {
         };
         // BSD always inherits the directory's group; Linux only under setgid.
         let gid = match parent_info {
-            Some((m, g)) if cfg!(not(target_os = "linux")) || m & 0o2000 != 0 => g,
+            Some((m, g)) if cfg!(not(target_os = "linux")) || m & 0o2000 != 0 => Some(g),
             _ => req.gid(),
         };
         let changes = hfsplus::volume::FileMetadataChanges {
             mode,
-            uid: Some(req.uid()),
-            gid: Some(gid),
+            uid: req.uid(),
+            gid,
             atime: None,
             mtime: None,
             ctime: None,
@@ -376,6 +380,31 @@ impl HfsPlusFilesystem {
 /// Internal helper: convert an `hfsplus::Error` to a FUSE `Errno`.
 fn fuse_errno(e: &hfsplus::Error) -> Errno {
     errno_of(e)
+}
+
+/// Internal helper: the full POSIX mode (type and permission bits) of an object,
+/// as stored in the catalog record's BSD info.
+fn object_mode(object: &Object) -> u32 {
+    match object {
+        Object::Directory(dir) => u32::from(dir.bsd_info.file_mode),
+        Object::File(file) => u32::from(file.bsd_info.file_mode),
+    }
+}
+
+/// Internal helper: a `SetAttr` `SystemTime` to Unix seconds (0 if pre-epoch).
+fn system_time_to_unix_secs(t: std::time::SystemTime) -> i64 {
+    t.duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Internal helper: a `SetAttr` time to Unix seconds, treating `Now` as the
+/// current time. Absent attributes are handled by the caller.
+fn time_to_unix_secs(t: fuser::TimeOrNow) -> i64 {
+    match t {
+        fuser::TimeOrNow::SpecificTime(t) => system_time_to_unix_secs(t),
+        fuser::TimeOrNow::Now => system_time_to_unix_secs(std::time::SystemTime::now()),
+    }
 }
 
 /// Convert a FUSE name (bytes) to UTF-16 for HFS+.
@@ -423,7 +452,7 @@ impl Filesystem for HfsPlusFilesystem {
         Ok(())
     }
 
-    fn destroy(&mut self) {
+    fn destroy(&self) {
         let mut guard = self.volume.write().unwrap();
         *guard = None;
     }
@@ -494,29 +523,24 @@ impl Filesystem for HfsPlusFilesystem {
         _req: &Request,
         ino: INodeNo,
         _fh: FileHandle,
-        offset: i64,
-        whence: i32,
+        offset: u64,
+        whence: Whence,
         reply: ReplyLseek,
     ) {
-        // FUSE_SEEK_DATA = 4, FUSE_SEEK_HOLE = 8 (same as Linux userspace constants).
-        const SEEK_DATA: i32 = 4;
-        const SEEK_HOLE: i32 = 8;
-
         let cnid = inode_to_cnid(ino);
         let result = match self.get_read_volume() {
             Ok(holder) => match self.lookup_cnid(cnid) {
                 Ok(Some(object)) if !object.is_dir() => match whence {
-                    SEEK_DATA => match holder.volume.seek_data(&object, offset as u64) {
+                    Whence::Data => match holder.volume.seek_data(&object, offset) {
                         Ok(Some(pos)) => Ok(pos),
                         Ok(None) => Err(Errno::ENXIO),
                         Err(e) => Err(fuse_errno(&e)),
                     },
-                    SEEK_HOLE => match holder.volume.seek_hole(&object, offset as u64) {
+                    Whence::Hole => match holder.volume.seek_hole(&object, offset) {
                         Ok(Some(pos)) => Ok(pos),
                         Ok(None) => Err(Errno::ENXIO),
                         Err(e) => Err(fuse_errno(&e)),
                     },
-                    _ => Err(Errno::EINVAL),
                 },
                 Ok(Some(_)) => Err(Errno::EISDIR),
                 Ok(None) => Err(Errno::ENOENT),
@@ -525,7 +549,7 @@ impl Filesystem for HfsPlusFilesystem {
             Err(e) => Err(fuse_errno(&e)),
         };
         match result {
-            Ok(pos) => reply.offset(pos as i64),
+            Ok(pos) => reply.offset(pos),
             Err(e) => reply.error(e),
         }
     }
@@ -560,7 +584,14 @@ impl Filesystem for HfsPlusFilesystem {
         }
     }
 
-    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
+    fn open(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        reply: ReplyOpen,
+    ) {
         match self.lookup_cnid(inode_to_cnid(ino)) {
             Ok(Some(object)) if !object.is_dir() => {
                 let fh = self
@@ -687,7 +718,7 @@ impl Filesystem for HfsPlusFilesystem {
                     let attr = object_to_attr(entry, holder.volume(), self.expanded_times);
                     let name = utf16_to_bytes(entry.name());
                     let name = OsStr::from_bytes(&name);
-                    if reply.add(attr.ino, index, name, &TTL, &attr, Generation(0)) {
+                    if reply.add(index, name, &TTL, &attr, Generation(0)) {
                         break;
                     }
                 }
@@ -731,9 +762,12 @@ impl Filesystem for HfsPlusFilesystem {
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
-        _flags: i32,
+        mode: Mode,
+        umask: Mode,
+        _flags: OpenFlags,
+        _kill_suid_gid: bool,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
         let utf16 = match name_to_utf16(name) {
@@ -745,7 +779,9 @@ impl Filesystem for HfsPlusFilesystem {
         };
 
         let parent_cnid = inode_to_cnid(parent);
-        let mode = u32::from(S_IFREG) | (mode & !umask & 0o7777);
+        // `Mode` carries permission bits only; `create` always makes a regular
+        // file, so the file-type bits are supplied here.
+        let mode = u32::from(S_IFREG) | (mode.bits() & !umask.bits() & 0o7777) as u32;
         let made = self
             .with_writable(|wvol| wvol.create_file(parent_cnid.0, &utf16))
             .and_then(|cnid| {
@@ -772,9 +808,12 @@ impl Filesystem for HfsPlusFilesystem {
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        kind: FileType,
+        mode: Mode,
+        umask: Mode,
         rdev: u32,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let utf16 = match name_to_utf16(name) {
@@ -782,18 +821,31 @@ impl Filesystem for HfsPlusFilesystem {
             Err(e) => return reply.error(e),
         };
         let parent_cnid = inode_to_cnid(parent);
+        // `Mode` carries permission bits only; the file-type bits come from the
+        // separate `kind` argument. The kernel may already have applied the
+        // umask, but applying it again is idempotent against a umask of zero
+        // bits and matches the previous behaviour when it had not.
+        let perms = mode.bits() & !umask.bits() & 0o7777;
+        let file_mode = match kind {
+            FileType::RegularFile => S_IFREG,
+            FileType::Directory => S_IFDIR,
+            FileType::Symlink => S_IFLNK,
+            FileType::CharDevice => S_IFCHR,
+            FileType::BlockDevice => S_IFBLK,
+            FileType::NamedPipe => S_IFIFO,
+            FileType::Socket => S_IFSOCK,
+        };
+        let mode = u32::from(file_mode) | u32::from(perms);
         // The kernel has already refused device nodes from unprivileged callers.
-        let mode = (mode & !(umask & 0o777)) as u16;
-        let regular = mode & S_IFMT == S_IFREG;
         let made = self
             .with_writable(|wvol| {
-                if regular {
+                if kind == FileType::RegularFile {
                     wvol.create_file(parent_cnid.0, &utf16)
                 } else {
-                    wvol.create_special(parent_cnid.0, &utf16, mode, rdev)
+                    wvol.create_special(parent_cnid.0, &utf16, mode as u16, rdev)
                 }
             })
-            .and_then(|cnid| self.finish_create(req, parent_cnid, cnid, Some(u32::from(mode))));
+            .and_then(|cnid| self.finish_create(req, parent_cnid, cnid, Some(mode)));
         match made {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(fuse_errno(&e)),
@@ -805,8 +857,10 @@ impl Filesystem for HfsPlusFilesystem {
         req: &Request,
         parent: INodeNo,
         name: &OsStr,
-        mode: u32,
-        umask: u32,
+        mode: Mode,
+        umask: Mode,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let utf16 = match name_to_utf16(name) {
@@ -818,7 +872,8 @@ impl Filesystem for HfsPlusFilesystem {
         };
 
         let parent_cnid = inode_to_cnid(parent);
-        let mode = u32::from(S_IFDIR) | (mode & !umask & 0o7777);
+        // `Mode` is permission bits only; a directory is always S_IFDIR.
+        let mode = u32::from(S_IFDIR) | (mode.bits() & !umask.bits() & 0o7777) as u32;
         let made = self
             .with_writable(|wvol| wvol.create_folder(parent_cnid.0, &utf16))
             .and_then(|cnid| self.finish_create(req, parent_cnid, cnid, Some(mode)));
@@ -916,6 +971,7 @@ impl Filesystem for HfsPlusFilesystem {
         newparent: INodeNo,
         newname: &OsStr,
         flags: fuser::RenameFlags,
+        _owner: Option<Owner>,
         reply: ReplyEmpty,
     ) {
         let from_name = match name_to_utf16(name) {
@@ -1006,23 +1062,32 @@ impl Filesystem for HfsPlusFilesystem {
         &self,
         _req: &Request,
         ino: INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        atime: Option<fuser::TimeOrNow>,
-        mtime: Option<fuser::TimeOrNow>,
-        _ctime: Option<std::time::SystemTime>,
+        changes: SetAttr,
         _fh: Option<FileHandle>,
-        crtime: Option<std::time::SystemTime>,
-        _chgtime: Option<std::time::SystemTime>,
-        _bkuptime: Option<std::time::SystemTime>,
-        _flags: Option<fuser::BsdFileFlags>,
+        _kill_suid_gid: bool,
         reply: ReplyAttr,
     ) {
         let cnid = inode_to_cnid(ino).0;
 
-        if let Some(new_size) = size {
+        // `Mode` holds permission bits only; chmod leaves the file type alone,
+        // so re-attach the type currently on the inode. An absent attribute is
+        // left absent (None), never defaulted to zero.
+        let mode_u32 = match changes.mode {
+            Some(mode) => match self.get_read_volume() {
+                Ok(holder) => match holder.volume.lookup_cnid(Cnid(cnid)) {
+                    Ok(Some(object)) => {
+                        let current_type = object_mode(&object) & u32::from(S_IFMT);
+                        Some(current_type | mode.bits() as u32)
+                    }
+                    Ok(None) => return reply.error(Errno::ENOENT),
+                    Err(e) => return reply.error(fuse_errno(&e)),
+                },
+                Err(e) => return reply.error(fuse_errno(&e)),
+            },
+            None => None,
+        };
+
+        if let Some(new_size) = changes.size {
             // `truncate_file` refuses a no-op, which POSIX (and O_TRUNC on an
             // empty file) expects to succeed.
             let unchanged = self.get_read_volume().and_then(|holder| {
@@ -1045,53 +1110,24 @@ impl Filesystem for HfsPlusFilesystem {
             }
         }
 
-        let has_meta_changes = mode.is_some()
-            || uid.is_some()
-            || gid.is_some()
-            || atime.is_some()
-            || mtime.is_some()
-            || crtime.is_some();
+        let has_meta_changes = mode_u32.is_some()
+            || changes.uid.is_some()
+            || changes.gid.is_some()
+            || changes.atime.is_some()
+            || changes.mtime.is_some()
+            || changes.crtime.is_some();
         if has_meta_changes {
-            let changes = hfsplus::volume::FileMetadataChanges {
-                mode,
-                uid,
-                gid,
-                atime: atime.and_then(|t| match t {
-                    fuser::TimeOrNow::SpecificTime(t) => t
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .map(|d| d.as_secs() as i64),
-                    fuser::TimeOrNow::Now => Some(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0),
-                    ),
-                }),
-                mtime: mtime.and_then(|t| match t {
-                    fuser::TimeOrNow::SpecificTime(t) => t
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .map(|d| d.as_secs() as i64),
-                    fuser::TimeOrNow::Now => Some(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0),
-                    ),
-                }),
-                ctime: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|d| d.as_secs() as i64),
-                birthtime: crtime.and_then(|t| {
-                    t.duration_since(std::time::UNIX_EPOCH)
-                        .ok()
-                        .map(|d| d.as_secs() as i64)
-                }),
+            let changes_meta = hfsplus::volume::FileMetadataChanges {
+                mode: mode_u32,
+                uid: changes.uid,
+                gid: changes.gid,
+                atime: changes.atime.map(time_to_unix_secs),
+                mtime: changes.mtime.map(time_to_unix_secs),
+                ctime: changes.ctime.map(system_time_to_unix_secs),
+                birthtime: changes.crtime.map(system_time_to_unix_secs),
                 finder_info: None,
             };
-            match self.with_writable(|wvol| wvol.modify_file_metadata(cnid, changes)) {
+            match self.with_writable(|wvol| wvol.modify_file_metadata(cnid, changes_meta)) {
                 Ok(_) => {}
                 Err(e) => {
                     reply.error(fuse_errno(&e));
@@ -1120,6 +1156,8 @@ impl Filesystem for HfsPlusFilesystem {
         parent: INodeNo,
         link_name: &OsStr,
         target: &std::path::Path,
+        _owner: Owner,
+        _security_contexts: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
         let utf16 = match name_to_utf16(link_name) {
@@ -1150,8 +1188,9 @@ impl Filesystem for HfsPlusFilesystem {
         ino: INodeNo,
         name: &OsStr,
         value: &[u8],
-        _flags: i32,
+        flags: fuser::XattrFlags,
         _position: u32,
+        _kill_sgid: bool,
         reply: ReplyEmpty,
     ) {
         let cnid = inode_to_cnid(ino).0;
@@ -1170,6 +1209,39 @@ impl Filesystem for HfsPlusFilesystem {
         if hfsplus::attributes::names::is_system_attribute(name_str) {
             reply.error(Errno::EPERM);
             return;
+        }
+
+        // Honour the setxattr(2) create/replace flags where the platform's
+        // `XattrFlags` defines them (Linux, macOS and the BSDs that expose them).
+        // The library's `setxattr` always inserts, so check existence first to
+        // express the semantics the kernel expects: CREATE fails with EEXIST when
+        // the name exists, REPLACE fails with ENODATA when it does not. `position`
+        // is not meaningful for xattrs and is ignored. `kill_sgid` is only
+        // meaningful with FUSE_SETXATTR_EXT, which the HFS+ attribute model does
+        // not use.
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = flags;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let exists = match self.get_read_volume() {
+            Ok(holder) => match holder.volume.lookup_cnid(Cnid(cnid)) {
+                Ok(Some(object)) => holder
+                    .volume
+                    .getxattr(&object, name_str)
+                    .is_ok_and(|v| v.is_some()),
+                _ => false,
+            },
+            Err(_) => false,
+        };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if flags.contains(fuser::XattrFlags::XATTR_CREATE) && exists {
+                reply.error(Errno::EEXIST);
+                return;
+            }
+            if flags.contains(fuser::XattrFlags::XATTR_REPLACE) && !exists {
+                reply.error(Errno::NO_XATTR);
+                return;
+            }
         }
 
         match self.with_writable(|wvol| wvol.setxattr(cnid, name_str, value)) {
@@ -1329,22 +1401,29 @@ impl Filesystem for HfsPlusFilesystem {
         _fh: FileHandle,
         offset: u64,
         length: u64,
-        mode: i32,
+        mode: fuser::FallocateFlags,
         reply: ReplyEmpty,
     ) {
-        // Linux fallocate mode flags:
-        const FALLOC_FL_KEEP_SIZE: i32 = 0x01;
-        const FALLOC_FL_PUNCH_HOLE: i32 = 0x02;
-
         let cnid = inode_to_cnid(ino).0;
 
-        if mode & FALLOC_FL_PUNCH_HOLE == FALLOC_FL_PUNCH_HOLE {
+        // `FALLOC_FL_PUNCH_HOLE`/`FALLOC_FL_KEEP_SIZE` are defined by fuser only
+        // on the platforms whose fallocate(2) uses them (Linux, macOS). Elsewhere
+        // the kernel does not send them and a fallocate is an allocation, so the
+        // platform gate collapses every request to the allocate path.
+        #[cfg(target_os = "linux")]
+        let punch_hole = mode.contains(fuser::FallocateFlags::FALLOC_FL_PUNCH_HOLE);
+        #[cfg(target_os = "linux")]
+        let keep_size = mode.contains(fuser::FallocateFlags::FALLOC_FL_KEEP_SIZE);
+        #[cfg(not(target_os = "linux"))]
+        let (punch_hole, keep_size) = (false, true);
+
+        if punch_hole {
             // Requires KEEP_SIZE per POSIX.
             match self.with_writable(|wvol| wvol.punch_hole(cnid, offset, length)) {
                 Ok(_) => reply.ok(),
                 Err(e) => reply.error(fuse_errno(&e)),
             }
-        } else if mode == 0 || mode == FALLOC_FL_KEEP_SIZE {
+        } else if keep_size || mode.is_empty() {
             // Default: allocate space (possibly extending the file). HFS+
             // allocates on write, so we zero-extend to ensure the blocks exist.
             // The library's truncate_file handles both growth (allocate + zero)
@@ -1370,7 +1449,7 @@ impl Filesystem for HfsPlusFilesystem {
         offset_out: u64,
         len: u64,
         _flags: CopyFileRangeFlags,
-        reply: ReplyWrite,
+        reply: ReplyCopyFileRange,
     ) {
         let cnid_in = inode_to_cnid(ino_in);
         let cnid_out = inode_to_cnid(ino_out);
@@ -1420,6 +1499,6 @@ impl Filesystem for HfsPlusFilesystem {
             }
         };
 
-        reply.written(written as u32);
+        reply.copied(written as u64);
     }
 }

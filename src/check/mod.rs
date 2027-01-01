@@ -400,7 +400,7 @@ fn reachable_nodes<D: crate::blockdev::BlockDevice + ?Sized>(
 /// mask = (0x80 >> bitPos);
 /// ```
 fn expected_node_map(reachable: &[u32], total_nodes: u32) -> Vec<u8> {
-    let mut map = vec![0u8; ((total_nodes as usize) + 7) / 8];
+    let mut map = vec![0u8; total_nodes.div_ceil(8) as usize];
     for node in reachable {
         let Some(slot) = map.get_mut((*node / 8) as usize) else {
             continue;

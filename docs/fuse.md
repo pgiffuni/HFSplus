@@ -1,6 +1,6 @@
 # FUSE adapter (`hfsplus-fuse`)
 
-A thin FUSE adapter over the `hfsplus` library, built on `fuser` 0.18.
+A thin FUSE adapter over the `hfsplus` library, built on `fuser` 0.23 (minimum Rust 1.85).
 
 ## Architecture
 

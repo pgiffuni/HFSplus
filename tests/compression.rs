@@ -55,7 +55,7 @@ fn a_decmpfs_file_reads_back_as_its_uncompressed_contents() {
     let data = vol.read_file(&file, 1 << 20).expect("read_file");
 
     let pattern = b"HFS+ decmpfs zlib compression test data. ".to_vec();
-    let expected: Vec<u8> = std::iter::repeat(pattern).take(10).flatten().collect();
+    let expected: Vec<u8> = pattern.repeat(10);
     assert_eq!(
         data, expected,
         "the decompressed contents must be the original 410-byte pattern"
