@@ -200,7 +200,8 @@ impl AttrKey {
             std::cmp::Ordering::Equal => {}
             ord => return ord,
         }
-        match a.name.as_bytes().cmp(b.name.as_bytes()) {
+        // By UTF-16 code unit, which differs from `str` order above U+FFFF.
+        match a.name.encode_utf16().cmp(b.name.encode_utf16()) {
             std::cmp::Ordering::Equal => {}
             ord => return ord,
         }

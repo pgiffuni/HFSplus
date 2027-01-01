@@ -1,10 +1,14 @@
-//! Insertion and removal in the catalog B-tree, at any depth.
+//! Insertion and removal in the catalog and attributes B-trees, at any depth.
+//!
+//! Both trees share this code; `WritableVolume::tree` says which one the
+//! node-level helpers (named for the catalog) are working on.
 //!
 //! One routine, `splice`, edits a node on the path from the root and passes the
 //! consequences (split, changed first key, emptied node) on to the parent, as
 //! Apple's `BTInsertRecord` and `BTDeleteRecord` do.
 
-use super::WritableVolume;
+use super::{Tree, WritableVolume};
+use crate::attributes::key::AttrKey;
 use crate::blockdev::BlockDeviceMut;
 use crate::btree::header::{
     allocate_node, FIRST_LEAF_OFFSET, FREE_NODES_OFFSET, LAST_LEAF_OFFSET, LEAF_RECORDS_OFFSET,
@@ -40,41 +44,82 @@ fn space(records: &[Vec<u8>]) -> usize {
         + 2
 }
 
+/// The position of `key` among `records`, which are in order.
+fn search<K>(
+    records: &[Vec<u8>],
+    key: &K,
+    parse: impl Fn(&[u8]) -> Result<K>,
+    compare: impl Fn(&K, &K) -> std::cmp::Ordering,
+) -> Result<(usize, bool)> {
+    for (i, record) in records.iter().enumerate() {
+        match compare(&parse(record)?, key) {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Equal => return Ok((i, true)),
+            std::cmp::Ordering::Greater => return Ok((i, false)),
+        }
+    }
+    Ok((records.len(), false))
+}
+
 impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
     pub(super) fn insert_catalog_record(&mut self, record: &[u8]) -> Result<()> {
+        self.insert_tree_record(record)
+    }
+
+    pub(super) fn remove_catalog_record(&mut self, key: &CatalogKey) -> Result<()> {
+        self.remove_tree_record(&key.to_record())
+    }
+
+    /// Insert `record`, whose key must not be present, into the current tree.
+    pub(super) fn insert_tree_record(&mut self, record: &[u8]) -> Result<()> {
         self.reserve_catalog_nodes()?;
-        let key = self.parse_catalog_key(record)?;
-        let (path, leaf) = self.catalog_path(&key)?;
+        let count = self.btree_header_leaf_records()? + 1;
+
+        // An empty attributes tree has no nodes at all.
+        if self.btree_header_u16(TREE_DEPTH_OFFSET)? == 0 {
+            let root = self.take_catalog_node()?;
+            let node_size = self.catalog_node_size()?;
+            let leaf = Self::build_node(node_size, LEAF, 1, 0, 0, &[record.to_vec()])?;
+            self.write_catalog_node(root, &leaf)?;
+            self.write_btree_header_u16(TREE_DEPTH_OFFSET, 1)?;
+            self.write_btree_header_u32(ROOT_NODE_OFFSET, root)?;
+            self.write_btree_header_u32(FIRST_LEAF_OFFSET, root)?;
+            self.write_btree_header_u32(LAST_LEAF_OFFSET, root)?;
+            return self.write_btree_header_u32(LEAF_RECORDS_OFFSET, count);
+        }
+
+        let (path, leaf) = self.tree_path(record)?;
         let records = records_of(&self.read_catalog_node(leaf)?)?;
-        let (at, found) = self.position(&records, &key)?;
+        let (at, found) = self.position(&records, record)?;
         if found {
-            return Err(Error::invalid(
-                "catalog",
-                format!(
+            let message = match CatalogKey::from_record(record, 516) {
+                Ok(key) if self.tree == Tree::Catalog => format!(
                     "CNID {} already has a child named {:?}",
                     key.parent_id.0,
                     key.name_string()
                 ),
-            ));
+                _ => "the key already exists".to_string(),
+            };
+            return Err(Error::invalid("B-tree", message));
         }
-        let count = self.btree_header_leaf_records()? + 1;
         self.write_btree_header_u32(LEAF_RECORDS_OFFSET, count)?;
         self.splice(&path, leaf, at, 0, vec![record.to_vec()])
     }
 
-    pub(super) fn remove_catalog_record(&mut self, key: &CatalogKey) -> Result<()> {
+    /// Remove the record whose key is that of `key` from the current tree.
+    pub(super) fn remove_tree_record(&mut self, key: &[u8]) -> Result<()> {
         // A new first key can be longer than the old one and split a parent.
         // On a full volume that is unlikely enough not to block the removal.
         match self.reserve_catalog_nodes() {
             Err(Error::NoSpace { .. }) | Ok(()) => {}
             Err(e) => return Err(e),
         }
-        let (path, leaf) = self.catalog_path(key)?;
+        let (path, leaf) = self.tree_path(key)?;
         let records = records_of(&self.read_catalog_node(leaf)?)?;
         let (at, found) = self.position(&records, key)?;
         if !found {
             return Err(Error::NotFound {
-                what: "catalog record to remove",
+                what: "B-tree record to remove",
             });
         }
         let count = self.btree_header_leaf_records()?;
@@ -103,7 +148,15 @@ impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
 
         if records.is_empty() {
             let Some((parent, above)) = path.split_last() else {
-                // An empty tree is a single empty leaf.
+                // An empty attributes tree has no root; an empty catalog, which
+                // never happens on a sound volume, is a single empty leaf.
+                if self.tree == Tree::Attributes {
+                    self.write_btree_header_u16(TREE_DEPTH_OFFSET, 0)?;
+                    self.write_btree_header_u32(ROOT_NODE_OFFSET, 0)?;
+                    self.write_btree_header_u32(FIRST_LEAF_OFFSET, 0)?;
+                    self.write_btree_header_u32(LAST_LEAF_OFFSET, 0)?;
+                    return self.release_catalog_node(num);
+                }
                 let empty = Self::build_node(node_size, LEAF, 1, 0, 0, &[])?;
                 self.write_catalog_node(num, &empty)?;
                 self.write_btree_header_u16(TREE_DEPTH_OFFSET, 1)?;
@@ -185,7 +238,7 @@ impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
     }
 
     /// The index nodes from the root down, and the leaf that `key` belongs in.
-    fn catalog_path(&self, key: &CatalogKey) -> Result<(Vec<Step>, u32)> {
+    fn tree_path(&self, key: &[u8]) -> Result<(Vec<Step>, u32)> {
         let depth = self.btree_header_u16(TREE_DEPTH_OFFSET)?;
         let mut num = self.btree_header_u32(ROOT_NODE_OFFSET)?;
         let mut path = Vec::new();
@@ -194,7 +247,7 @@ impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
             let records = records_of(&node)?;
             if node[8] != INDEX || records.is_empty() {
                 return Err(Error::invalid(
-                    "catalog index",
+                    "B-tree index",
                     format!("node {num} is not a usable index node"),
                 ));
             }
@@ -216,29 +269,34 @@ impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
     }
 
     /// How many of `records` sort before `key`, and whether the next equals it.
-    fn position(&self, records: &[Vec<u8>], key: &CatalogKey) -> Result<(usize, bool)> {
-        let catalog = crate::catalog::lookup::Catalog::open(
-            &*self.device,
-            &self.header.catalog_file,
-            self.header.block_size,
-            self.header.is_hfsx(),
-        )?;
-        for (i, record) in records.iter().enumerate() {
-            let (existing, _) = crate::catalog::lookup::split_record(record)
-                .ok_or_else(|| Error::invalid("catalog record", "key could not be decoded"))?;
-            match catalog.compare_keys(&existing, key) {
-                Ordering::Less => {}
-                Ordering::Equal => return Ok((i, true)),
-                Ordering::Greater => return Ok((i, false)),
+    fn position(&self, records: &[Vec<u8>], key: &[u8]) -> Result<(usize, bool)> {
+        match self.tree {
+            Tree::Catalog => {
+                let catalog = crate::catalog::lookup::Catalog::open(
+                    &*self.device,
+                    &self.header.catalog_file,
+                    self.header.block_size,
+                    self.header.is_hfsx(),
+                )?;
+                let parse = |record: &[u8]| {
+                    // `maxKeyLength` of the HFS+ catalog (TN1150).
+                    CatalogKey::from_record(record, 516)
+                        .map_err(|e| Error::invalid("catalog key", e.to_string()))
+                };
+                search(records, &parse(key)?, parse, |a, b| {
+                    match catalog.compare_keys(a, b) {
+                        Ordering::Less => std::cmp::Ordering::Less,
+                        Ordering::Equal => std::cmp::Ordering::Equal,
+                        Ordering::Greater => std::cmp::Ordering::Greater,
+                    }
+                })
+            }
+            Tree::Attributes => {
+                // `maxKeyLength` of the attributes tree.
+                let parse = |record: &[u8]| AttrKey::from_record(record, 266);
+                search(records, &parse(key)?, parse, AttrKey::compare)
             }
         }
-        Ok((records.len(), false))
-    }
-
-    fn parse_catalog_key(&self, record: &[u8]) -> Result<CatalogKey> {
-        // `maxKeyLength` of the HFS+ catalog (TN1150).
-        CatalogKey::from_record(record, 516)
-            .map_err(|e| Error::invalid("catalog key", e.to_string()))
     }
 
     fn set_link(&mut self, num: u32, at: usize, value: u32) -> Result<()> {

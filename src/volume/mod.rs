@@ -27,6 +27,7 @@
 
 mod catalog_tree;
 
+use crate::attributes::key::AttrKey as AttrKeyOf;
 use crate::blockdev::{BlockDevice, BlockDeviceMut};
 use crate::btree::node::NODE_DESCRIPTOR_SIZE;
 use crate::btree::ExtentKey;
@@ -864,6 +865,13 @@ pub struct FileMetadataChanges {
     pub finder_info: Option<[u8; 16]>,
 }
 
+/// A B-tree of the volume that can be edited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tree {
+    Catalog,
+    Attributes,
+}
+
 /// A volume opened for mutation.
 ///
 /// This type exists to make the trust boundary explicit rather than to expose
@@ -961,6 +969,8 @@ pub struct FileMetadataChanges {
 /// the same helpers, so their multi-structure writes are covered by the same
 /// transaction boundary.
 pub struct WritableVolume<'d, D: ?Sized> {
+    /// The B-tree that the node-level helpers work on.
+    tree: Tree,
     /// Exclusive access to the bytes, for as long as this exists.
     device: &'d mut D,
     /// The validated header, kept so a mutation does not re-read it and so the
@@ -1098,6 +1108,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         };
 
         Ok(WritableVolume {
+            tree: Tree::Catalog,
             device,
             header,
             kind,
@@ -2090,8 +2101,23 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         if body.len() == crate::catalog::record::FILE_RECORD_SIZE {
             let record = crate::catalog::record::FileRecord::parse(body)?;
             let has_data = record.data_fork.total_blocks > 0 || record.data_fork.logical_size > 0;
-            if !record.is_hard_link() && has_data {
-                self.truncate_file_inner(record.file_id.0, 0)?;
+            if !record.is_hard_link() {
+                let cnid = record.file_id.0;
+                if has_data {
+                    self.truncate_file_inner(cnid, 0)?;
+                }
+                if record.resource_fork.total_blocks > 0 {
+                    let mut record = self.read_file_record(cnid)?;
+                    self.release_resource_fork_blocks(&mut record, cnid)?;
+                    self.replace_catalog_record(cnid, &record)?;
+                }
+                self.delete_all_attributes(cnid)?;
+            }
+        } else if body.len() == crate::catalog::record::FOLDER_RECORD_SIZE {
+            let record = crate::catalog::record::FolderRecord::parse(body)?;
+            // Only for a folder that is really going: not a link, and empty.
+            if !record.is_hard_link() && record.valence == 0 {
+                self.delete_all_attributes(record.folder_id.0)?;
             }
         }
         self.remove_inner(parent, name)
@@ -2418,6 +2444,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
                     // must drop too.
                     self.release_blocks(&mut inode, 0, inode_cnid)?;
                     self.release_resource_fork_blocks(&mut inode, inode_cnid)?;
+                    self.delete_all_attributes(inode_cnid)?;
                     self.remove_catalog_record(&inode_key)?;
                     if let Err(e) = self.remove_catalog_record(&inode_thread_key) {
                         let _ = self.insert_catalog_record(&inode_old_bytes_val.0);
@@ -3995,7 +4022,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         let at = {
             let bt = BTreeFile::open(
                 &*self.device,
-                &self.header.catalog_file,
+                self.tree_fork(),
                 self.header.block_size,
                 self.header.is_hfsx(),
             )?;
@@ -4081,7 +4108,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         use crate::btree::io::BTreeFile;
         let bt = BTreeFile::open(
             &*self.device,
-            &self.header.catalog_file,
+            self.tree_fork(),
             self.header.block_size,
             self.header.is_hfsx(),
         )?;
@@ -4094,7 +4121,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         let at = {
             let bt = BTreeFile::open(
                 &*self.device,
-                &self.header.catalog_file,
+                self.tree_fork(),
                 self.header.block_size,
                 self.header.is_hfsx(),
             )?;
@@ -4197,10 +4224,10 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
 
         let node_size = self.catalog_node_size()? as u64;
         let block_size = u64::from(self.header.block_size);
-        let clump = u64::from(self.header.catalog_file.clump_size.max(1));
+        let clump = u64::from(self.tree_fork().clump_size.max(1));
         let old_total = self.btree_header_u32(TOTAL_NODES_OFFSET)?;
         let want_nodes = want_nodes.max(old_total + 1);
-        let eof = self.header.catalog_file.logical_size;
+        let eof = self.tree_fork().logical_size;
         let min_eof = u64::from(want_nodes) * node_size;
         if eof >= min_eof {
             return Ok(());
@@ -4231,7 +4258,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
 
         // The catalog's extents live in the volume header, so extending the fork is
         // a header write: append the extent, then raise the two counts.
-        let mut fork = self.header.catalog_file;
+        let mut fork = *self.tree_fork();
 
         // If the new allocation is contiguous with the last extent, extend that
         // extent in place instead of consuming a new inline slot. Eight inline
@@ -4295,10 +4322,10 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         self.write_catalog_fork(&fork, free_blocks)?;
         // The in-memory header moves with the on-disk one *here*, not at the end of
         // this method. Everything below re-opens the B-tree through
-        // `self.header.catalog_file`, and the volume header is the only place that
+        // `self.tree_fork()`, and the volume header is the only place that
         // fork's length is recorded -- so a stale copy here pairs the new
         // `totalNodes` with the old `logicalSize` and the tree refuses to open.
-        self.header.catalog_file = fork;
+        *self.tree_fork_mut() = fork;
 
         let new_total = u32::try_from(fork.logical_size / node_size).unwrap_or(old_total + 1);
         let new_map_nodes = self.extend_node_map(old_total, new_total)?;
@@ -4447,7 +4474,12 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         fork: &crate::format::fork::ForkData,
         free_blocks: u32,
     ) -> Result<()> {
-        let at = crate::blockdev::VOLUME_HEADER_OFFSET + 112 + 80 * 2; // the catalog is the third of the five forks
+        // The catalog is the third of the five forks, attributes the fourth.
+        let slot = match self.tree {
+            Tree::Catalog => 2,
+            Tree::Attributes => 3,
+        };
+        let at = crate::blockdev::VOLUME_HEADER_OFFSET + 112 + 80 * slot;
         self.journal_write(at, &fork.to_bytes())?;
         // A fork's length and location changed, which is the one thing the alternate
         // header exists to record. See `sync_backup_header`.
@@ -4460,7 +4492,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         use crate::btree::io::BTreeFile;
         let bt = BTreeFile::open(
             &*self.device,
-            &self.header.catalog_file,
+            self.tree_fork(),
             self.header.block_size,
             self.header.is_hfsx(),
         )?;
@@ -4479,7 +4511,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         let at = {
             let bt = BTreeFile::open(
                 &*self.device,
-                &self.header.catalog_file,
+                self.tree_fork(),
                 self.header.block_size,
                 self.header.is_hfsx(),
             )?;
@@ -4591,7 +4623,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         use crate::btree::io::BTreeFile;
         let bt = BTreeFile::open(
             &*self.device,
-            &self.header.catalog_file,
+            self.tree_fork(),
             self.header.block_size,
             self.header.is_hfsx(),
         )?;
@@ -5343,15 +5375,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         };
 
         self.insert_attribute_record(&record)?;
-
-        // Set kHFSHasAttributesMask on the catalog record so fsck.hfsplus
-        // sees the attribute we just wrote. A file with attributes must
-        // declare them or fsck reports a mismatch between the catalog
-        // claim and the tree's contents.
-        let mut file_record = self.read_file_record(cnid)?;
-        file_record.flags |= crate::catalog::record::K_HFS_HAS_ATTRIBUTES_MASK;
-        self.touch_record(&mut file_record)?;
-        self.replace_catalog_record(cnid, &file_record)
+        self.mark_has_attributes(cnid, true)
     }
 
     /// Write a compressed file to the volume.
@@ -5504,10 +5528,11 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     fn attributes_inline_limit(&self) -> Result<usize> {
         let header = self.attributes_btree_header()?;
         let node_size = header.node_size as usize;
-        // Key overhead: 2 (length) + 2 (pad) + 4 (fileID) + 4 (startBlock) +
-        // 2 (attrNameLen) + 2 (minimum name), and a typical short name of ~20 chars.
-        // Record overhead: 4 (type) + 8 (reserved) + 4 (attrSize).
-        Ok(node_size.saturating_sub(46 + 20 + 12))
+        // Half a node, as Apple's `hfs_attr_inline_max` has it, so that two
+        // records always fit and a split into two nodes always succeeds: the
+        // node descriptor and three offsets, halved, less the largest key, the
+        // record header and an index pointer.
+        Ok((node_size.saturating_sub(14 + 3 * 2) / 2).saturating_sub(268 + 16 + 4))
     }
 
     fn attributes_btree_header(&self) -> Result<crate::btree::header::BTreeHeader> {
@@ -5520,164 +5545,141 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         Ok(*bt.header())
     }
 
-    /// Insert a full attribute record (key + body) into the attributes B-tree,
-    /// replacing any existing record with the same fileID + name.
-    fn insert_attribute_record(&mut self, record: &[u8]) -> Result<()> {
-        use crate::attributes::key::AttrKey;
-        use crate::btree::io::BTreeFile;
-        use crate::btree::node::{insert_record, NodeKind};
-
-        let bt = BTreeFile::open(
-            &*self.device,
-            &self.header.attributes_file,
-            self.header.block_size,
-            true,
-        )?;
-        let btree_header = *bt.header();
-        let max_key_length = btree_header.max_key_length as usize;
-        let first_leaf = btree_header.first_leaf_node;
-
-        let incoming = AttrKey::from_record(record, max_key_length)
-            .map_err(|e| Error::invalid("attribute key", e.to_string()))?;
-
-        let node_num = self.attributes_leaf_for(&incoming, first_leaf)?;
-        let bytes = bt.read_node_bytes(node_num)?;
-        let node = bt.parse_node(&bytes)?;
-        if node.kind() != NodeKind::Leaf {
-            return Err(Error::invalid("attributes", "expected a leaf node"));
+    /// The fork that holds the current tree.
+    fn tree_fork(&self) -> &crate::format::fork::ForkData {
+        match self.tree {
+            Tree::Catalog => &self.header.catalog_file,
+            Tree::Attributes => &self.header.attributes_file,
         }
+    }
 
-        let mut at = node.num_records();
-        let mut existing_index: Option<usize> = None;
-        for index in 0..node.num_records() {
-            let node_record = node.record(index)?;
-            let Some(existing_key) = attr_key_from_record(node_record, max_key_length) else {
+    fn tree_fork_mut(&mut self) -> &mut crate::format::fork::ForkData {
+        match self.tree {
+            Tree::Catalog => &mut self.header.catalog_file,
+            Tree::Attributes => &mut self.header.attributes_file,
+        }
+    }
+
+    /// Run `f` with the node-level B-tree helpers pointed at the attributes tree.
+    fn in_attributes_tree<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R>) -> Result<R> {
+        self.tree = Tree::Attributes;
+        let result = f(self);
+        self.tree = Tree::Catalog;
+        result
+    }
+
+    /// Every attribute record of `cnid`, key and body, in tree order.
+    fn attribute_records(&mut self, cnid: u32) -> Result<Vec<(AttrKeyOf, Vec<u8>)>> {
+        // A volume may have been formatted with no attributes file at all.
+        if self.header.attributes_file.logical_size == 0 {
+            return Ok(Vec::new());
+        }
+        self.in_attributes_tree(|v| {
+            let total = v.btree_header_u32(crate::btree::header::TOTAL_NODES_OFFSET)?;
+            let mut num = v.btree_header_u32(crate::btree::header::FIRST_LEAF_OFFSET)?;
+            let mut out = Vec::new();
+            for _ in 0..total {
+                if num == 0 || num >= total {
+                    break;
+                }
+                let node = v.read_catalog_node(num)?;
+                for i in 0..usize::from(crate::btree::node::num_records(&node)?) {
+                    let record = Self::record_at(&node, i)?;
+                    let key = AttrKeyOf::from_record(&record, 266)?;
+                    if key.file_id == cnid {
+                        out.push((key, record));
+                    }
+                }
+                num = u32::from_be_bytes([node[0], node[1], node[2], node[3]]);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Remove attribute records, and free the blocks of any forked values.
+    fn delete_attribute_records(&mut self, records: &[(AttrKeyOf, Vec<u8>)]) -> Result<()> {
+        use crate::attributes::record::AttrRecord;
+
+        let mut freed_ranges: Vec<(u32, u32)> = Vec::new();
+        for (_, record) in records {
+            let Some((_, body)) = crate::attributes::split_attr_record(record) else {
                 continue;
             };
-            match AttrKey::compare(&existing_key, &incoming) {
-                std::cmp::Ordering::Less => continue,
-                std::cmp::Ordering::Equal => {
-                    existing_index = Some(index as usize);
-                    at = index;
-                    break;
-                }
-                std::cmp::Ordering::Greater => {
-                    at = index;
-                    break;
+            let extents = match AttrRecord::from_record(body) {
+                Ok(AttrRecord::Fork { fork }) => fork.extents,
+                Ok(AttrRecord::Extents { extents }) => extents,
+                _ => continue,
+            };
+            for ext in extents.iter() {
+                if ext.block_count > 0 {
+                    freed_ranges.push((ext.start_block, ext.block_count));
                 }
             }
         }
+        self.in_attributes_tree(|v| {
+            records
+                .iter()
+                .try_for_each(|(_, record)| v.remove_tree_record(record))
+        })?;
 
-        let mut buf = bytes.clone();
-        match existing_index {
-            Some(idx) => {
-                // Replace in place if same size (inline overwrite).
-                let old_record = node.record(u16::try_from(idx).unwrap_or(0))?;
-                if old_record.len() == record.len() {
-                    let offset = node.record_offset(idx as u16)?;
-                    buf[offset..offset + record.len()].copy_from_slice(record);
-                } else {
-                    // Different size: remove old, insert new.
-                    crate::btree::node::remove_record(&mut buf, idx)?;
-                    insert_record(&mut buf, at as usize, record)
-                        .map_err(|e| Error::invalid("attributes insertion", e.to_string()))?;
-                }
+        if !freed_ranges.is_empty() {
+            let mut map = self.load_allocation_map()?;
+            let mut freed = 0u32;
+            for (start, count) in freed_ranges {
+                map.release(start, count)?;
+                freed += count;
             }
-            None => {
-                insert_record(&mut buf, at as usize, record)
-                    .map_err(|e| Error::invalid("attributes insertion", e.to_string()))?;
-            }
+            let free_blocks = self.header.free_blocks.checked_add(freed).ok_or_else(|| {
+                Error::overflow("volume_header.freeBlocks when freeing attribute blocks")
+            })?;
+            self.write_allocation_bitmap(&map, free_blocks)?;
         }
-
-        let at_offset = bt.node_offset(node_num)?;
-        let header_at = bt.node_offset(0)?;
-        drop(bt);
-
-        self.journal_write(at_offset, &buf)?;
-
-        // Update leaf record count in the attributes B-tree header.
-        let leaf_records = if existing_index.is_some() {
-            btree_header.leaf_records
-        } else {
-            btree_header.leaf_records + 1
-        };
-        self.journal_write(
-            header_at
-                + crate::btree::header::HEADER_RECORD_OFFSET as u64
-                + crate::btree::header::LEAF_RECORDS_OFFSET,
-            &leaf_records.to_be_bytes(),
-        )?;
         Ok(())
     }
 
-    /// Find the leaf node that should contain a key, walking the attributes tree.
-    fn attributes_leaf_for(
-        &self,
-        target: &crate::attributes::key::AttrKey,
-        first_leaf: u32,
-    ) -> Result<u32> {
-        use crate::attributes::key::AttrKey;
-        use crate::btree::io::BTreeFile;
-        use crate::btree::node::NodeKind;
+    /// Remove every attribute of an object that is being deleted.
+    fn delete_all_attributes(&mut self, cnid: u32) -> Result<()> {
+        let records = self.attribute_records(cnid)?;
+        self.delete_attribute_records(&records)
+    }
 
-        let bt = BTreeFile::open(
-            &*self.device,
-            &self.header.attributes_file,
-            self.header.block_size,
-            true,
-        )?;
-        let btree_header = *bt.header();
-        let max_key_length = btree_header.max_key_length as usize;
-
-        let mut node_num = btree_header.root_node;
-        let mut budget = btree_header.total_nodes;
-
-        while budget > 0 && node_num != 0 {
-            budget -= 1;
-            let bytes = bt.read_node_bytes(node_num)?;
-            let node = bt.parse_node(&bytes)?;
-
-            if node.kind() == NodeKind::Leaf {
-                return Ok(node_num);
-            }
-            if node.kind() != NodeKind::Index {
-                break;
-            }
-
-            // Walk the index node's keys looking for the child that bounds our key.
-            let mut child = 0u32;
-            for index in 0..node.num_records() {
-                let rec = node.record(index)?;
-                // Index record: keyLength(2) + key body + childPtr(4)
-                let key_len = usize::from(u16::from_be_bytes([rec[0], rec[1]]));
-                let key_end = 2 + key_len;
-                if rec.len() < key_end + 4 {
-                    continue;
-                }
-                let key_bytes = &rec[2..key_end];
-                let child_ptr = u32::from_be_bytes([
-                    rec[key_end],
-                    rec[key_end + 1],
-                    rec[key_end + 2],
-                    rec[key_end + 3],
-                ]);
-                let Ok(idx_key) =
-                    crate::attributes::key::AttrKey::from_record(key_bytes, max_key_length)
-                else {
-                    child = child_ptr;
-                    continue;
-                };
-                if AttrKey::compare(&idx_key, target) == std::cmp::Ordering::Greater {
-                    break;
-                }
-                child = child_ptr;
-            }
-            if child == 0 {
-                child = first_leaf;
-            }
-            node_num = child;
+    /// Set or clear `kHFSHasAttributesMask` on a file or folder record. fsck
+    /// compares it with the attributes tree.
+    fn mark_has_attributes(&mut self, cnid: u32, has: bool) -> Result<()> {
+        let mut body = self.find_catalog_record_any(cnid)?.ok_or(Error::NotFound {
+            what: "catalog record",
+        })?;
+        // `flags` follows `recordType` in file and folder records alike.
+        let mut flags = u16::from_be_bytes([body[2], body[3]]);
+        if has {
+            flags |= crate::catalog::record::K_HFS_HAS_ATTRIBUTES_MASK;
+        } else {
+            flags &= !crate::catalog::record::K_HFS_HAS_ATTRIBUTES_MASK;
         }
-        Ok(first_leaf)
+        body[2..4].copy_from_slice(&flags.to_be_bytes());
+        let now =
+            crate::timestamp::now_hfs(self.header.has_expanded_times()).map_err(|e| Error::Io {
+                message: e.to_string(),
+            })?;
+        // `attributeModDate`, at the same offset in both.
+        body[20..24].copy_from_slice(&now.to_be_bytes());
+        self.replace_catalog_body(cnid, &body)
+    }
+
+    /// Insert a full attribute record (key + body) into the attributes B-tree,
+    /// replacing any attribute with the same fileID + name.
+    fn insert_attribute_record(&mut self, record: &[u8]) -> Result<()> {
+        let key = AttrKeyOf::from_record(record, 266)?;
+        let mut old = self.attribute_records(key.file_id)?;
+        old.retain(|(existing, _)| existing.name == key.name);
+        self.delete_attribute_records(&old)?;
+
+        // Records are kept to an even length.
+        let mut record = record.to_vec();
+        if record.len() % 2 != 0 {
+            record.push(0);
+        }
+        self.in_attributes_tree(|v| v.insert_tree_record(&record))
     }
 
     /// Remove an extended attribute from the file identified by `cnid`.
@@ -5696,201 +5698,17 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     }
 
     fn removexattr_inner(&mut self, cnid: u32, name: &str) -> Result<()> {
-        use crate::attributes::key::AttrKey;
-        use crate::btree::io::BTreeFile;
-        use crate::btree::node::NodeKind;
-
-        let bt = BTreeFile::open(
-            &*self.device,
-            &self.header.attributes_file,
-            self.header.block_size,
-            true,
-        )?;
-        let btree_header = *bt.header();
-        let max_key_length = btree_header.max_key_length as usize;
-        let first_leaf = btree_header.first_leaf_node;
-
-        let target = AttrKey {
-            file_id: cnid,
-            start_block: 0,
-            name: name.to_string(),
-        };
-
-        let node_num = self.attributes_leaf_for(&target, first_leaf)?;
-        let bytes = bt.read_node_bytes(node_num)?;
-        let node = bt.parse_node(&bytes)?;
-        if node.kind() != NodeKind::Leaf {
-            return Err(Error::invalid("attributes", "expected a leaf node"));
-        }
-
-        let mut found: Vec<usize> = Vec::new();
-        let mut freed_ranges: Vec<(u32, u32)> = Vec::new();
-        for index in 0..node.num_records() {
-            let rec = node.record(index)?;
-            let Some(existing_key) = attr_key_from_record(rec, max_key_length) else {
-                continue;
-            };
-            // Match on file_id and name only; start_block distinguishes
-            // continuation records for forked attributes.
-            if existing_key.file_id == cnid && existing_key.name == target.name {
-                found.push(index as usize);
-                // Collect extent descriptors from Fork and Extents records so
-                // the allocation blocks they point at can be freed in the bitmap.
-                if let Some((_key, body)) = crate::attributes::split_attr_record(rec) {
-                    if let Ok(attr_rec) = crate::attributes::record::AttrRecord::from_record(body) {
-                        match attr_rec {
-                            crate::attributes::record::AttrRecord::Fork { fork } => {
-                                for ext in fork.extents.iter() {
-                                    freed_ranges.push((ext.start_block, ext.block_count));
-                                }
-                            }
-                            crate::attributes::record::AttrRecord::Extents { extents } => {
-                                for ext in extents.iter() {
-                                    freed_ranges.push((ext.start_block, ext.block_count));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            } else if AttrKey::compare(&existing_key, &target) == std::cmp::Ordering::Greater {
-                break;
-            }
-        }
-
-        if found.is_empty() {
+        let mut records = self.attribute_records(cnid)?;
+        let total = records.len();
+        records.retain(|(key, _)| key.name == name);
+        if records.is_empty() {
             return Err(Error::NotFound {
                 what: "extended attribute",
             });
         }
-
-        let mut buf = bytes.clone();
-        // Remove from the highest index first so lower indices stay valid.
-        for &idx in found.iter().rev() {
-            crate::btree::node::remove_record(&mut buf, idx)?;
-        }
-        let removed_count = found.len();
-        let at = bt.node_offset(node_num)?;
-        let header_at = bt.node_offset(0)?;
-        let node_size = btree_header.node_size as usize;
-        drop(bt);
-
-        let new_count = btree_header
-            .leaf_records
-            .checked_sub(removed_count as u32)
-            .ok_or(Error::invalid("attributes", "leaf record count underflow"))?;
-
-        if new_count == 0 {
-            // The tree is now empty. fsck.hfsplus validates that an empty
-            // B-tree has treeDepth=0, rootNode=0, firstLeafNode=0,
-            // lastLeafNode=0, and that the leaf node is returned to the free
-            // list (freeNodes incremented, node-map bit cleared, node erased).
-            let mut header_node = self.device.read_vec(header_at, node_size)?;
-            let hdr = crate::btree::header::HEADER_RECORD_OFFSET;
-            let mut free_nodes = btree_header.free_nodes;
-
-            // Erase the leaf node (zero it) so the checker sees a clean free node.
-            self.journal_write(at, &vec![0u8; node_size])?;
-
-            // Reset the header record fields that describe a non-empty tree.
-            // treeDepth (u16) at offset 0
-            let tree_depth = header_node.get_mut(hdr..hdr + 2).ok_or(Error::invalid(
-                "attributes",
-                "header node too short for treeDepth",
-            ))?;
-            tree_depth.copy_from_slice(&0u16.to_be_bytes());
-            // rootNode (u32) at offset 2
-            let root_node = header_node.get_mut(hdr + 2..hdr + 6).ok_or(Error::invalid(
-                "attributes",
-                "header node too short for rootNode",
-            ))?;
-            root_node.copy_from_slice(&0u32.to_be_bytes());
-            // firstLeafNode (u32) at offset 10
-            let first_leaf = header_node
-                .get_mut(hdr + 10..hdr + 14)
-                .ok_or(Error::invalid(
-                    "attributes",
-                    "header node too short for firstLeafNode",
-                ))?;
-            first_leaf.copy_from_slice(&0u32.to_be_bytes());
-            // lastLeafNode (u32) at offset 14
-            let last_leaf = header_node
-                .get_mut(hdr + 14..hdr + 18)
-                .ok_or(Error::invalid(
-                    "attributes",
-                    "header node too short for lastLeafNode",
-                ))?;
-            last_leaf.copy_from_slice(&0u32.to_be_bytes());
-
-            // Clear the leaf node's bit in the node map and bump freeNodes.
-            crate::btree::header::free_node(
-                &mut header_node,
-                &mut free_nodes,
-                btree_header.root_node,
-            )?;
-
-            // Write freeNodes (u32 at header offset 26) into the header node.
-            let free_off = hdr + crate::btree::header::FREE_NODES_OFFSET as usize;
-            let free_nodes_field =
-                header_node
-                    .get_mut(free_off..free_off + 4)
-                    .ok_or(Error::invalid(
-                        "attributes",
-                        "header node too short for freeNodes",
-                    ))?;
-            free_nodes_field.copy_from_slice(&free_nodes.to_be_bytes());
-
-            // Write the modified header node back in one journal transaction.
-            self.journal_write(header_at, &header_node)?;
-        } else {
-            // Still has records. Update leaf_records count and write the
-            // updated leaf node.
-            self.journal_write(at, &buf)?;
-            self.journal_write(
-                header_at
-                    + crate::btree::header::HEADER_RECORD_OFFSET as u64
-                    + crate::btree::header::LEAF_RECORDS_OFFSET,
-                &new_count.to_be_bytes(),
-            )?;
-        }
-
-        // Free any allocation blocks owned by the removed attribute records.
-        // A forked attribute carries its value in data fork blocks described by
-        // extent records in the attributes B-tree; removing the records must
-        // also release those blocks in the allocation bitmap.
-        if !freed_ranges.is_empty() {
-            let mut map = self.load_allocation_map()?;
-            for (start, count) in &freed_ranges {
-                map.release(*start, *count)?;
-            }
-            let freed_total = freed_ranges.iter().map(|(_, c)| c).sum::<u32>();
-            let free_blocks = self
-                .header
-                .free_blocks
-                .checked_add(freed_total)
-                .ok_or_else(|| {
-                    Error::overflow("volume_header.freeBlocks when freeing attribute blocks")
-                })?;
-            self.write_allocation_bitmap(&map, free_blocks)?;
-        }
-
-        // Clear kHFSHasAttributesMask on the catalog record if this was the
-        // last attribute, so the catalog claim matches the tree's contents.
-        // fsck.hfsplus compares the two and rejects a mismatch.
-        let still_has = {
-            let attrs = crate::attributes::AttributesFile::open(
-                &*self.device,
-                &self.header.attributes_file,
-                self.header.block_size,
-                true,
-            )?;
-            !attrs.attributes_for(cnid)?.is_empty()
-        };
-        if !still_has {
-            let mut file_record = self.read_file_record(cnid)?;
-            file_record.flags &= !crate::catalog::record::K_HFS_HAS_ATTRIBUTES_MASK;
-            self.touch_record(&mut file_record)?;
-            self.replace_catalog_record(cnid, &file_record)?;
+        self.delete_attribute_records(&records)?;
+        if records.len() == total {
+            self.mark_has_attributes(cnid, false)?;
         }
         Ok(())
     }
@@ -7342,26 +7160,6 @@ fn file_times(f: &FileRecord, volume_expanded: bool) -> Times {
         accessed: f.timestamp(f.access_date, volume_expanded),
         backed_up: f.timestamp(f.backup_date, volume_expanded),
     }
-}
-
-/// Extract the attribute key from a node record, splitting the length
-/// prefix from the key body.
-///
-/// This is the attribute-tree analogue of `catalog::lookup::split_record`.
-/// Returns `None` if the record is too short or the key fails to parse.
-fn attr_key_from_record(
-    record: &[u8],
-    max_key_length: usize,
-) -> Option<crate::attributes::key::AttrKey> {
-    use crate::attributes::key::AttrKey;
-    if record.len() < 2 {
-        return None;
-    }
-    let declared = usize::from(u16::from_be_bytes([record[0], record[1]]));
-    if declared > max_key_length || declared + 2 > record.len() {
-        return None;
-    }
-    AttrKey::from_record(&record[0..2 + declared.min(max_key_length)], max_key_length).ok()
 }
 
 /// Volume statistics, as `statfs` would report them.

@@ -6705,3 +6705,48 @@ fn a_small_journal_does_not_fill_up() {
     assert!(journal.is_clean(), "nothing may be left to replay");
     let _ = std::fs::remove_file(&img);
 }
+
+/// A new volume's attributes tree has no nodes, and enough attributes make it
+/// split; deleting the file must give back its resource fork and attributes.
+#[test]
+fn attributes_work_on_a_new_volume_and_go_with_the_file() {
+    let total = 32 * 1024 * 1024u64;
+    let img = std::env::temp_dir().join(format!("xattr-{}.img", unique()));
+    std::fs::File::create(&img).unwrap().set_len(total).unwrap();
+    let mut dev = FileDevice::open_writable(&img).unwrap();
+    hfsplus::format::writer::format_volume(
+        &mut dev, "X", total, 4096, 4096, false, false, None, 0, 0, 0o022,
+    )
+    .expect("format");
+
+    let name: Vec<u16> = "f".encode_utf16().collect();
+    let mut volume = WritableVolume::open(&mut dev).expect("open");
+    let cnid = volume.create_file(2, &name).expect("create");
+    volume
+        .write_resource_fork(cnid, &[7; 20_000])
+        .expect("resource fork");
+    // Enough 600-byte values to need index nodes and more than the first nodes.
+    for i in 0..300 {
+        volume
+            .setxattr(cnid, &format!("user.{i:04}"), &[1; 600])
+            .unwrap_or_else(|e| panic!("set {i}: {e}"));
+    }
+    volume.unlink(2, &name).expect("unlink");
+    drop(volume);
+
+    let attributes = hfsplus::volume::Volume::open(&dev).expect("reopen");
+    assert_eq!(attributes.header().file_count, 0);
+    drop(attributes);
+    let header = hfsplus::format::volume_header::VolumeHeader::read_from(&dev).expect("header");
+    let tree = hfsplus::attributes::AttributesFile::open(
+        &dev,
+        &header.attributes_file,
+        header.block_size,
+        true,
+    )
+    .expect("attributes tree");
+    assert!(tree.is_empty());
+    assert_eq!(tree.header().root_node, 0);
+
+    let _ = std::fs::remove_file(&img);
+}
