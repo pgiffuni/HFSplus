@@ -70,7 +70,11 @@ fn file_mode(file: &FileAttrs) -> u32 {
 /// Build a `fuser::FileAttr` from a directory's attributes.
 pub fn dir_attrs_to_file_attr(dir: &DirAttrs, expanded: bool) -> fuser::FileAttr {
     let mode = dir_mode(dir);
-    let nlink = 2u32; // directories have . and .. entries
+    // As Apple's `hfs_vnop_getattr` does without a sub-folder count: the number
+    // of entries, plus `.` and the name in the parent. It counts files too, but
+    // erring high is safe, whereas a constant 2 tells tools such as `find` that
+    // there is nothing to descend into.
+    let nlink = dir.valence.saturating_add(2);
     let (atime, mtime, ctime, crtime) = times_to_fileattr(&dir.times, expanded);
 
     fuser::FileAttr {
