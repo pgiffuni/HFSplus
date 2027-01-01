@@ -9,7 +9,7 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hfsplus::catalog::cnid::ROOT_FOLDER_ID;
-use hfsplus::catalog::record::{S_IFDIR, S_IFLNK, S_IFREG};
+use hfsplus::catalog::record::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK};
 use hfsplus::catalog::Cnid;
 use hfsplus::timestamp::to_bsd_time;
 use hfsplus::volume::{DirAttrs, FileAttrs, Object, Times};
@@ -60,12 +60,11 @@ fn file_mode(file: &FileAttrs) -> u32 {
         0 => 0o644,
         m => u32::from(m),
     };
-    let type_bits: u32 = if file.record.is_symlink() {
-        S_IFLNK as u32
+    if perms & u32::from(S_IFMT) != 0 {
+        perms
     } else {
-        S_IFREG as u32
-    };
-    perms | type_bits
+        perms | u32::from(S_IFREG)
+    }
 }
 
 /// Build a `fuser::FileAttr` from a directory's attributes.
@@ -93,6 +92,18 @@ pub fn dir_attrs_to_file_attr(dir: &DirAttrs, expanded: bool) -> fuser::FileAttr
     }
 }
 
+/// The FUSE type of a non-directory, from the type bits of its mode.
+pub fn file_kind(file: &FileAttrs) -> fuser::FileType {
+    match file.bsd_info.file_mode & S_IFMT {
+        _ if file.record.is_symlink() => fuser::FileType::Symlink,
+        S_IFIFO => fuser::FileType::NamedPipe,
+        S_IFSOCK => fuser::FileType::Socket,
+        S_IFCHR => fuser::FileType::CharDevice,
+        S_IFBLK => fuser::FileType::BlockDevice,
+        _ => fuser::FileType::RegularFile,
+    }
+}
+
 /// Build a `fuser::FileAttr` from a file's attributes.
 ///
 /// `vol` is used to look up the `com.apple.decmpfs` attribute and report the
@@ -103,16 +114,22 @@ pub fn file_attrs_to_file_attr<D: hfsplus::blockdev::BlockDevice + ?Sized>(
     expanded: bool,
 ) -> fuser::FileAttr {
     let mode = file_mode(file);
-    let nlink = file.link_count;
+    // `special` is a link count only on a hard-link inode; on a device node it
+    // is the device number.
+    let nlink = if file.record.has_link_chain() {
+        file.link_count
+    } else {
+        1
+    };
     let size = {
         let obj = Object::File(file.clone());
         obj.posix_size(vol)
     };
     let (atime, mtime, ctime, crtime) = times_to_fileattr(&file.times, expanded);
-    let kind = if file.record.is_symlink() {
-        fuser::FileType::Symlink
-    } else {
-        fuser::FileType::RegularFile
+    let kind = file_kind(file);
+    let rdev = match kind {
+        fuser::FileType::CharDevice | fuser::FileType::BlockDevice => file.bsd_info.special,
+        _ => 0,
     };
 
     fuser::FileAttr {
@@ -128,7 +145,7 @@ pub fn file_attrs_to_file_attr<D: hfsplus::blockdev::BlockDevice + ?Sized>(
         nlink,
         uid: file.bsd_info.owner_id,
         gid: file.bsd_info.group_id,
-        rdev: 0,
+        rdev,
         blksize: 0,
         flags: 0,
     }

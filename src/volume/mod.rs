@@ -1818,6 +1818,60 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         Ok(cnid)
     }
 
+    /// `mknod(2)`: create a FIFO, socket or device node. `mode` carries the
+    /// type bits; `rdev` is stored for block and character devices.
+    pub fn create_special(
+        &mut self,
+        parent: u32,
+        name: &[u16],
+        mode: u16,
+        rdev: u32,
+    ) -> Result<u32> {
+        use crate::catalog::record::{S_IFBLK, S_IFCHR, S_IFIFO, S_IFMT, S_IFSOCK};
+
+        let kind = mode & S_IFMT;
+        if ![S_IFIFO, S_IFSOCK, S_IFCHR, S_IFBLK].contains(&kind) {
+            return Err(Error::invalid("mknod", "not a special file type"));
+        }
+        self.begin_transaction()?;
+        let result = self.create_file_inner(parent, name).and_then(|cnid| {
+            let mut record = self.read_file_record(cnid)?;
+            record.bsd_info.file_mode = mode;
+            if kind == S_IFCHR || kind == S_IFBLK {
+                record.bsd_info.special = rdev;
+            }
+            self.replace_catalog_record(cnid, &record)?;
+            Ok(cnid)
+        });
+        if result.is_ok() {
+            self.end_transaction()?;
+        } else {
+            self.abandon_transaction();
+        }
+        result
+    }
+
+    /// `rename(2)` onto a name that is in use: remove the destination and move
+    /// the source there, in one transaction.
+    pub fn rename_replace(
+        &mut self,
+        from_parent: u32,
+        from_name: &[u16],
+        to_parent: u32,
+        to_name: &[u16],
+    ) -> Result<u32> {
+        self.begin_transaction()?;
+        let result = self
+            .unlink_inner(to_parent, to_name)
+            .and_then(|_| self.rename_inner(from_parent, from_name, to_parent, to_name));
+        if result.is_ok() {
+            self.end_transaction()?;
+        } else {
+            self.abandon_transaction();
+        }
+        result
+    }
+
     /// Delete the object called `name` in folder `parent`, and return its CNID.
     ///
     /// The inverse of [`Self::create_file`], and it is the first mutation here
@@ -2379,6 +2433,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
             .map_err(|e| Error::Io {
                 message: e.to_string(),
             })?;
+        record.attribute_mod_date = record.content_mod_date;
         let body = record.to_bytes();
         self.replace_catalog_body(cnid, &body)
     }
@@ -2595,6 +2650,12 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
             return Err(Error::invalid("link", "the name already exists"));
         }
         let private_folder = self.ensure_file_hardlinks_folder()?;
+        let kind = self.read_file_record(target)?.bsd_info.file_mode & 0o170000;
+        if kind == crate::catalog::record::S_IFCHR || kind == crate::catalog::record::S_IFBLK {
+            return Err(Error::unsupported(
+                "hard links to device nodes: the device number and link count share a field",
+            ));
+        }
         if self.read_file_record(target)?.is_hard_link() {
             return Err(Error::invalid(
                 "link",

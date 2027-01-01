@@ -32,14 +32,16 @@ use fuser::{
 
 use hfsplus::blockdev::FileDevice;
 use hfsplus::catalog::lookup::DirCursor;
-use hfsplus::catalog::record::{S_IFDIR, S_IFREG};
+use hfsplus::catalog::record::{S_IFDIR, S_IFMT, S_IFREG};
 use hfsplus::catalog::Cnid;
 use hfsplus::volume::{
     Object, Volume, WritableVolume, DIR_HARDLINKS_FOLDER, FILE_HARDLINKS_FOLDER,
 };
 use hfsplus::Error as HfsError;
 
-use crate::attr::{cnid_to_inode, dir_attrs_to_file_attr, file_attrs_to_file_attr, inode_to_cnid};
+use crate::attr::{
+    cnid_to_inode, dir_attrs_to_file_attr, file_attrs_to_file_attr, file_kind, inode_to_cnid,
+};
 use crate::error::errno_of;
 use crate::handles::{HandleTable, OpenDir, OpenFile};
 
@@ -285,6 +287,15 @@ impl HfsPlusFilesystem {
         holder.volume.lookup_cnid(cnid)
     }
 
+    /// Whether `name` in `parent` is a directory with entries.
+    fn is_non_empty_dir(&self, parent: Cnid, name: &[u16]) -> hfsplus::Result<bool> {
+        let holder = self.get_read_volume()?;
+        Ok(matches!(
+            holder.volume.lookup(parent, name)?,
+            Some(Object::Directory(d)) if d.valence > 0
+        ))
+    }
+
     /// All visible children of a directory. The hard-link metadata folders in
     /// the root are hidden.
     fn list_dir(&self, ino: INodeNo) -> hfsplus::Result<(Arc<VolumeHolder>, Vec<Object>)> {
@@ -368,10 +379,13 @@ fn fuse_errno(e: &hfsplus::Error) -> Errno {
 }
 
 /// Convert a FUSE name (bytes) to UTF-16 for HFS+.
-fn name_to_utf16(name: &OsStr) -> Option<Vec<u16>> {
-    std::str::from_utf8(name.as_bytes())
-        .ok()
-        .map(|s| s.encode_utf16().collect())
+fn name_to_utf16(name: &OsStr) -> Result<Vec<u16>, Errno> {
+    let name = std::str::from_utf8(name.as_bytes()).map_err(|_| Errno::EILSEQ)?;
+    let utf16: Vec<u16> = name.encode_utf16().collect();
+    if utf16.len() > 255 {
+        return Err(Errno::ENAMETOOLONG);
+    }
+    Ok(utf16)
 }
 
 /// Internal helper: convert an `Object` to a `fuser::FileAttr`.
@@ -388,12 +402,9 @@ fn object_to_attr<D: hfsplus::blockdev::BlockDevice + ?Sized>(
 
 /// Map an HFS+ object to a FUSE file type.
 fn entry_file_type(object: &Object) -> FileType {
-    if object.is_dir() {
-        FileType::Directory
-    } else if object.is_symlink() {
-        FileType::Symlink
-    } else {
-        FileType::RegularFile
+    match object {
+        Object::Directory(_) => FileType::Directory,
+        Object::File(file) => file_kind(file),
     }
 }
 
@@ -419,9 +430,9 @@ impl Filesystem for HfsPlusFilesystem {
 
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let utf16 = match name_to_utf16(name) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
@@ -697,7 +708,7 @@ impl Filesystem for HfsPlusFilesystem {
                         stat.file_count as u64 + stat.folder_count as u64,
                         0,
                         stat.block_size,
-                        stat.max_name_len * 4,
+                        stat.max_name_len,
                         stat.block_size,
                     );
                 }
@@ -726,9 +737,9 @@ impl Filesystem for HfsPlusFilesystem {
         reply: ReplyCreate,
     ) {
         let utf16 = match name_to_utf16(name) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
@@ -756,6 +767,39 @@ impl Filesystem for HfsPlusFilesystem {
         }
     }
 
+    fn mknod(
+        &self,
+        req: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        rdev: u32,
+        reply: ReplyEntry,
+    ) {
+        let utf16 = match name_to_utf16(name) {
+            Ok(n) => n,
+            Err(e) => return reply.error(e),
+        };
+        let parent_cnid = inode_to_cnid(parent);
+        // The kernel has already refused device nodes from unprivileged callers.
+        let mode = (mode & !(umask & 0o777)) as u16;
+        let regular = mode & S_IFMT == S_IFREG;
+        let made = self
+            .with_writable(|wvol| {
+                if regular {
+                    wvol.create_file(parent_cnid.0, &utf16)
+                } else {
+                    wvol.create_special(parent_cnid.0, &utf16, mode, rdev)
+                }
+            })
+            .and_then(|cnid| self.finish_create(req, parent_cnid, cnid, Some(u32::from(mode))));
+        match made {
+            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Err(e) => reply.error(fuse_errno(&e)),
+        }
+    }
+
     fn mkdir(
         &self,
         req: &Request,
@@ -766,9 +810,9 @@ impl Filesystem for HfsPlusFilesystem {
         reply: ReplyEntry,
     ) {
         let utf16 = match name_to_utf16(name) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
@@ -788,9 +832,9 @@ impl Filesystem for HfsPlusFilesystem {
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let utf16 = match name_to_utf16(name) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
@@ -804,14 +848,19 @@ impl Filesystem for HfsPlusFilesystem {
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let utf16 = match name_to_utf16(name) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
 
         let parent_cnid = inode_to_cnid(parent);
+        match self.is_non_empty_dir(parent_cnid, &utf16) {
+            Ok(false) => {}
+            Ok(true) => return reply.error(Errno::ENOTEMPTY),
+            Err(e) => return reply.error(fuse_errno(&e)),
+        }
         match self.with_writable(|wvol| wvol.unlink(parent_cnid.0, &utf16)) {
             Ok(_) => reply.ok(),
             Err(e) => reply.error(fuse_errno(&e)),
@@ -827,9 +876,9 @@ impl Filesystem for HfsPlusFilesystem {
         reply: ReplyEntry,
     ) {
         let utf16 = match name_to_utf16(newname) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
@@ -866,29 +915,69 @@ impl Filesystem for HfsPlusFilesystem {
         name: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: fuser::RenameFlags,
+        flags: fuser::RenameFlags,
         reply: ReplyEmpty,
     ) {
         let from_name = match name_to_utf16(name) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
         let to_name = match name_to_utf16(newname) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
 
+        // Exchange and whiteout are not implemented, and neither is
+        // RENAME_NOREPLACE at the FUSE level: a no-replace attempt that would
+        // hit an existing destination is rejected below as EEXIST. The
+        // underlying constant is Linux-only in fuser, so the permitted-flag
+        // check is gated on Linux and every other platform simply rejects any
+        // non-zero flag.
+        #[cfg(target_os = "linux")]
+        let unsupported = flags.bits() & !fuser::RenameFlags::RENAME_NOREPLACE.bits() != 0;
+        #[cfg(not(target_os = "linux"))]
+        let unsupported = flags.bits() != 0;
+        if unsupported {
+            return reply.error(Errno::EINVAL);
+        }
+
         let from_parent = inode_to_cnid(parent);
         let to_parent = inode_to_cnid(newparent);
-        match self
-            .with_writable(|wvol| wvol.rename(from_parent.0, &from_name, to_parent.0, &to_name))
-        {
+        // A destination with the source's own CNID is a case-only rename.
+        let replaces = self.get_read_volume().and_then(|holder| {
+            let from = holder.volume.lookup(from_parent, &from_name)?;
+            let to = holder.volume.lookup(to_parent, &to_name)?;
+            Ok(matches!((from, to), (Some(f), Some(t)) if f.cnid() != t.cnid()))
+        });
+        let replaces = match replaces {
+            Ok(r) => r,
+            Err(e) => return reply.error(fuse_errno(&e)),
+        };
+        if replaces {
+            if flags.bits() != 0 {
+                return reply.error(Errno::EEXIST);
+            }
+            match self.is_non_empty_dir(to_parent, &to_name) {
+                Ok(false) => {}
+                Ok(true) => return reply.error(Errno::ENOTEMPTY),
+                Err(e) => return reply.error(fuse_errno(&e)),
+            }
+        }
+        let renamed = self.with_writable(|wvol| {
+            let op = if replaces {
+                WritableVolume::rename_replace
+            } else {
+                WritableVolume::rename
+            };
+            op(wvol, from_parent.0, &from_name, to_parent.0, &to_name)
+        });
+        match renamed {
             Ok(_) => reply.ok(),
             Err(e) => reply.error(fuse_errno(&e)),
         }
@@ -934,7 +1023,20 @@ impl Filesystem for HfsPlusFilesystem {
         let cnid = inode_to_cnid(ino).0;
 
         if let Some(new_size) = size {
-            match self.with_writable(|wvol| wvol.truncate_file(cnid, new_size)) {
+            // `truncate_file` refuses a no-op, which POSIX (and O_TRUNC on an
+            // empty file) expects to succeed.
+            let unchanged = self.get_read_volume().and_then(|holder| {
+                Ok(holder
+                    .volume
+                    .lookup_cnid(Cnid(cnid))?
+                    .is_some_and(|o| o.posix_size(holder.volume()) == new_size))
+            });
+            let truncated = match unchanged {
+                Ok(true) => Ok(()),
+                Ok(false) => self.with_writable(|wvol| wvol.truncate_file(cnid, new_size)),
+                Err(e) => Err(e),
+            };
+            match truncated {
                 Ok(_) => {}
                 Err(e) => {
                     reply.error(fuse_errno(&e));
@@ -1021,9 +1123,9 @@ impl Filesystem for HfsPlusFilesystem {
         reply: ReplyEntry,
     ) {
         let utf16 = match name_to_utf16(link_name) {
-            Some(n) => n,
-            None => {
-                reply.error(Errno::EINVAL);
+            Ok(n) => n,
+            Err(e) => {
+                reply.error(e);
                 return;
             }
         };
