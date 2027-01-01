@@ -538,8 +538,8 @@ fn check_node_map<D: crate::blockdev::BlockDevice + ?Sized>(
 ///   is gratuitously reserved — so deriving the prefix from the volume is both
 ///   correct and not a guess at a fixed count.
 ///
-/// - **The backup volume header**, 1024 bytes before the end of the volume. That
-///   is in the *last* block, not one block from the end. Mining reference:
+/// - **The backup volume header**, 1024 bytes before the end of the volume. With
+///   blocks smaller than 1 KiB it spans more than one of the last blocks. Mining reference:
 ///   `core/hfs_vfsutils.c` reads the backup from `mdb` at that offset.
 ///
 /// # Errors
@@ -562,9 +562,7 @@ pub fn metadata_blocks(
         ));
     }
     let backup_block = ((volume_bytes - 1024) / u64::from(block_size)) as u32;
-    if backup_block < total_blocks {
-        blocks.push(backup_block);
-    }
+    blocks.extend(backup_block..total_blocks);
     Ok(blocks)
 }
 

@@ -150,8 +150,7 @@ mkdir -p "$MOUNTPOINT" || {
 }
 
 # Give pjdfstest room for file creation, chmod, chown, and link tests.
-# Stay at 128M: above this, hnewfs under-allocates the bitmap at -b 4096.
-truncate -s 128M "$IMAGE" || {
+truncate -s 256M "$IMAGE" || {
 	echo "truncate failed: $IMAGE" >&2
 	exit 1
 }

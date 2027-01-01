@@ -112,7 +112,7 @@ pub fn format_volume<D: BlockDeviceMut + ?Sized>(
     } else {
         0
     };
-    let layout = compute_layout(block_size, node_size, journal_blocks);
+    let layout = compute_layout(block_size, node_size, journal_blocks, total_blocks);
     let journal = if journaled {
         Some(JournalLayout {
             info_block: layout.journal_info_block,
@@ -214,13 +214,18 @@ struct JournalLayout {
 }
 
 /// Compute which blocks each special file occupies.
-fn compute_layout(block_size: u32, node_size: u16, journal_blocks: u32) -> VolumeLayout {
+fn compute_layout(
+    block_size: u32,
+    node_size: u16,
+    journal_blocks: u32,
+    total_blocks: u32,
+) -> VolumeLayout {
     // Block 0 is always reserved (boot blocks + master directory block).
     // The primary volume header lives at byte 1024 and is 1024 bytes, so the
     // allocation bitmap begins at the first block past it.
-    let next_allocation =
-        ((VOLUME_HEADER_OFFSET as u32 + 1024 + block_size - 1) / block_size).max(1);
-    let alloc_blocks = 1u32;
+    let next_allocation = reserved_blocks(block_size).0;
+    // One bit per allocation block, rounded up to whole blocks.
+    let alloc_blocks = ((total_blocks.saturating_add(7) / 8 + block_size - 1) / block_size).max(1);
     let alloc_start = next_allocation;
 
     // B-tree node counts: newfs_hfs allocates a minimum of 8 nodes per tree.
@@ -261,7 +266,13 @@ fn compute_layout(block_size: u32, node_size: u16, journal_blocks: u32) -> Volum
         journal_info_block: alloc_start + alloc_blocks,
         journal_data_start: alloc_start + alloc_blocks + 1,
         journal_data_end: alloc_start + alloc_blocks + 1 + journal_blocks,
-        allocation_fork: make_fork(alloc_start, alloc_blocks, 1, block_size as u16, block_size),
+        allocation_fork: make_fork(
+            alloc_start,
+            alloc_blocks,
+            alloc_blocks,
+            block_size as u16,
+            block_size,
+        ),
         extents_fork: make_fork(
             extents_start,
             extents_blocks,
@@ -322,12 +333,8 @@ fn build_volume_header(
     let journal_info_block = journal.map(|j| j.info_block).unwrap_or(0);
 
     let mut free_blocks = total_blocks;
-    free_blocks -= 1; // block 0: boot blocks + volume header.
-    let vh_block = VOLUME_HEADER_OFFSET as u32 / block_size;
-    if vh_block > 0 {
-        free_blocks -= 1; // primary volume header's own block.
-    }
-    free_blocks -= 1; // alternate volume header block.
+    let (head, tail) = reserved_blocks(block_size);
+    free_blocks -= head + tail;
     free_blocks -= layout.allocation_fork.total_blocks;
     free_blocks -= layout.extents_fork.total_blocks;
     free_blocks -= layout.catalog_fork.total_blocks;
@@ -371,6 +378,14 @@ fn build_volume_header(
     }
 }
 
+/// Blocks reserved at each end of the volume: the boot blocks and volume header
+/// occupy the first 1536 bytes, the alternate header and its padding the last
+/// 1024.
+fn reserved_blocks(block_size: u32) -> (u32, u32) {
+    let head = (VOLUME_HEADER_OFFSET as u32 + 512 + block_size - 1) / block_size;
+    (head, (1024 + block_size - 1) / block_size)
+}
+
 /// Write the allocation bitmap: bit set = allocated.
 fn write_allocation_bitmap<D: BlockDeviceMut + ?Sized>(
     device: &mut D,
@@ -380,7 +395,9 @@ fn write_allocation_bitmap<D: BlockDeviceMut + ?Sized>(
     journal: Option<&JournalLayout>,
 ) -> Result<()> {
     let bytes = crate::volume::bytes_for_blocks(total_blocks)?;
-    let mut bitmap = vec![0u8; bytes];
+    // Write the whole fork, so nothing stale on a reused device survives.
+    let fork_bytes = layout.allocation_fork.total_blocks as usize * block_size as usize;
+    let mut bitmap = vec![0u8; fork_bytes.max(bytes)];
 
     let mut mark = |start: u32, count: u32| {
         for b in start..start.saturating_add(count) {
@@ -395,16 +412,9 @@ fn write_allocation_bitmap<D: BlockDeviceMut + ?Sized>(
         }
     };
 
-    // Block 0 is always reserved (boot/MDB).
-    mark(0, 1);
-    // Primary volume header at byte 1024: mark the block that contains it.
-    let vh_block = VOLUME_HEADER_OFFSET as u32 / block_size;
-    if vh_block != 0 {
-        mark(vh_block, 1);
-    }
-    // The alternate volume header occupies the last 1024 bytes of the volume,
-    // which falls within the last allocation block.
-    mark(total_blocks - 1, 1);
+    let (head, tail) = reserved_blocks(block_size);
+    mark(0, head);
+    mark(total_blocks - tail, tail);
     mark(
         layout.allocation_fork.extents.raw[0].start_block,
         layout.allocation_fork.total_blocks,
