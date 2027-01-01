@@ -1123,7 +1123,10 @@ impl Filesystem for HfsPlusFilesystem {
                 gid: changes.gid,
                 atime: changes.atime.map(time_to_unix_secs),
                 mtime: changes.mtime.map(time_to_unix_secs),
-                ctime: changes.ctime.map(system_time_to_unix_secs),
+                // Linux does not send a ctime with chmod or chown.
+                ctime: Some(system_time_to_unix_secs(
+                    changes.ctime.unwrap_or_else(std::time::SystemTime::now),
+                )),
                 birthtime: changes.crtime.map(system_time_to_unix_secs),
                 finder_info: None,
             };

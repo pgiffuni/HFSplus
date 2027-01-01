@@ -4467,11 +4467,11 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// `new_upper`, the node number allocated by the caller for the upper half.
     ///
     /// Both halves are rebuilt from scratch by `build_node`, carrying the original
-    /// node's height. Index nodes have no sibling links (fLink/bLink are 0) and no
-    /// leaf-chain pointers, so the descriptor is written as zeros except for kind and
-    /// height.
+    /// node's height. Nodes are chained by fLink/bLink at every level, not only
+    /// among leaves, so the new half is linked in after the old one and the old
+    /// successor's bLink is rewritten.
     fn split_index_node(
-        &self,
+        &mut self,
         node_num: u32,
         promoted: &[u8],
         new_upper: u32,
@@ -4506,6 +4506,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
             }
         }
         records.insert(at.min(records.len()), promoted.to_vec());
+        drop(catalog);
 
         // Split by bytes at the midpoint, like the leaf split, so a node with one
         // large record and many small ones divides evenly instead of leaving one
@@ -4514,8 +4515,15 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         let lower = &records[..split_at];
         let upper = &records[split_at..];
         let sep = Self::index_record(&upper[0], new_upper)?;
-        let lower_node = Self::build_node(node_size, 0x00, height, 0, 0, lower)?;
-        let upper_node = Self::build_node(node_size, 0x00, height, 0, 0, upper)?;
+        let f_link = node.descriptor().f_link;
+        let b_link = node.descriptor().b_link;
+        let lower_node = Self::build_node(node_size, 0x00, height, new_upper, b_link, lower)?;
+        let upper_node = Self::build_node(node_size, 0x00, height, f_link, node_num, upper)?;
+        if f_link != 0 {
+            let mut successor = self.read_catalog_node(f_link)?;
+            successor[4..8].copy_from_slice(&new_upper.to_be_bytes());
+            self.write_catalog_node(f_link, &successor)?;
+        }
         Ok((lower_node, upper_node, sep))
     }
     /// verbatim from the leaf record, including its length prefix, so the two can
