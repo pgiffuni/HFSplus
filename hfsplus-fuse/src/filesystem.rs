@@ -47,7 +47,7 @@ use crate::attr::{
     cnid_to_inode, dir_attrs_to_file_attr, file_attrs_to_file_attr, file_kind, inode_to_cnid,
 };
 use crate::error::errno_of;
-use crate::handles::{HandleTable, OpenDir, OpenFile};
+use crate::handles::{HandleTable, OpenCounts, OpenDir, OpenFile};
 
 /// Attribute cache TTL for the initial implementation.
 const TTL: Duration = Duration::from_secs(1);
@@ -135,6 +135,7 @@ pub struct HfsPlusFilesystem {
     volume: RwLock<Option<Arc<VolumeHolder>>>,
     expanded_times: bool,
     handles: HandleTable,
+    open_files: OpenCounts,
 }
 
 impl HfsPlusFilesystem {
@@ -146,6 +147,7 @@ impl HfsPlusFilesystem {
             volume: RwLock::new(Some(Arc::new(holder))),
             expanded_times: expanded,
             handles: HandleTable::default(),
+            open_files: OpenCounts::default(),
         })
     }
 
@@ -156,8 +158,10 @@ impl HfsPlusFilesystem {
     /// operation.
     pub fn open_writable(image_path: &str) -> hfsplus::Result<Self> {
         // Validate writability by opening the device read-write.
-        let _probe = FileDevice::open_writable(image_path)?;
-        drop(_probe);
+        let mut probe = FileDevice::open_writable(image_path)?;
+        // Nothing is open yet, so any open-unlinked file is a leftover.
+        WritableVolume::open(&mut probe)?.remove_orphans()?;
+        drop(probe);
 
         let (holder, expanded) = make_holder(image_path)?;
         Ok(Self {
@@ -165,6 +169,7 @@ impl HfsPlusFilesystem {
             volume: RwLock::new(Some(Arc::new(holder))),
             expanded_times: expanded,
             handles: HandleTable::default(),
+            open_files: OpenCounts::default(),
         })
     }
 
@@ -213,6 +218,29 @@ impl HfsPlusFilesystem {
         *guard = None;
 
         result
+    }
+
+    /// Attributes of `object`, counting no links for an open-unlinked file.
+    fn attr_of(&self, object: &Object, volume: &Volume<'_, FileDevice>) -> fuser::FileAttr {
+        let mut attr = object_to_attr(object, volume, self.expanded_times);
+        if self.open_files.is_unlinked(object.cnid().0) {
+            attr.nlink = 0;
+        }
+        attr
+    }
+
+    /// The inode of the open file that `name` in `parent` leads to, if any.
+    fn open_file_at(&self, parent: Cnid, name: &[u16]) -> hfsplus::Result<Option<u32>> {
+        let holder = self.get_read_volume()?;
+        let object = holder
+            .volume
+            .lookup(parent, name)?
+            .map(|o| holder.volume.resolve_link(o))
+            .transpose()?;
+        Ok(match object {
+            Some(Object::File(file)) if self.open_files.is_open(file.cnid.0) => Some(file.cnid.0),
+            _ => None,
+        })
     }
 
     /// Read current file data and merge new data at `offset`, via a fresh
@@ -496,8 +524,7 @@ impl Filesystem for HfsPlusFilesystem {
         };
         match holder.volume.lookup_cnid(inode_to_cnid(ino)) {
             Ok(Some(object)) => {
-                let attr = object_to_attr(&object, holder.volume(), self.expanded_times);
-                reply.attr(&TTL, &attr);
+                reply.attr(&TTL, &self.attr_of(&object, holder.volume()));
             }
             Ok(None) => reply.error(Errno::ENOENT),
             Err(e) => reply.error(fuse_errno(&e)),
@@ -594,6 +621,7 @@ impl Filesystem for HfsPlusFilesystem {
     ) {
         match self.lookup_cnid(inode_to_cnid(ino)) {
             Ok(Some(object)) if !object.is_dir() => {
+                self.open_files.opened(inode_to_cnid(ino).0);
                 let fh = self
                     .handles
                     .insert_file(OpenFile::new_file(inode_to_cnid(ino)));
@@ -633,13 +661,21 @@ impl Filesystem for HfsPlusFilesystem {
     fn release(
         &self,
         _req: &Request,
-        _ino: INodeNo,
-        _fh: FileHandle,
+        ino: INodeNo,
+        fh: FileHandle,
         _flags: OpenFlags,
         _lock_owner: Option<fuser::LockOwner>,
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        self.handles.remove(fh.0);
+        let cnid = inode_to_cnid(ino).0;
+        if self.open_files.closed(cnid) {
+            if let Err(e) = self.with_writable(|wvol| wvol.remove_orphan(cnid)) {
+                // The next writable mount removes it.
+                eprintln!("hfsplus-fuse: deleting closed file {cnid}: {e}");
+            }
+        }
         reply.ok();
     }
 
@@ -790,6 +826,7 @@ impl Filesystem for HfsPlusFilesystem {
             });
         match made {
             Ok((cnid, attr)) => {
+                self.open_files.opened(cnid);
                 let fh = self.handles.insert_file(OpenFile::new_file(Cnid(cnid)));
                 reply.created(
                     &TTL,
@@ -895,8 +932,21 @@ impl Filesystem for HfsPlusFilesystem {
         };
 
         let parent_cnid = inode_to_cnid(parent);
-        match self.with_writable(|wvol| wvol.unlink(parent_cnid.0, &utf16)) {
-            Ok(_) => reply.ok(),
+        let removed = self
+            .open_file_at(parent_cnid, &utf16)
+            .and_then(|open| match open {
+                Some(cnid) => {
+                    if self.with_writable(|wvol| wvol.unlink_open(parent_cnid.0, &utf16))? {
+                        self.open_files.unlinked(cnid);
+                    }
+                    Ok(())
+                }
+                None => self
+                    .with_writable(|wvol| wvol.unlink(parent_cnid.0, &utf16))
+                    .map(|_| ()),
+            });
+        match removed {
+            Ok(()) => reply.ok(),
             Err(e) => reply.error(fuse_errno(&e)),
         }
     }
@@ -1015,6 +1065,12 @@ impl Filesystem for HfsPlusFilesystem {
             Ok(r) => r,
             Err(e) => return reply.error(fuse_errno(&e)),
         };
+        // A destination that is still open outlives its name, as in `unlink`.
+        let open_destination = match replaces.then(|| self.open_file_at(to_parent, &to_name)) {
+            Some(Ok(open)) => open,
+            Some(Err(e)) => return reply.error(fuse_errno(&e)),
+            None => None,
+        };
         if replaces {
             if flags.bits() != 0 {
                 return reply.error(Errno::EEXIST);
@@ -1024,6 +1080,19 @@ impl Filesystem for HfsPlusFilesystem {
                 Ok(true) => return reply.error(Errno::ENOTEMPTY),
                 Err(e) => return reply.error(fuse_errno(&e)),
             }
+        }
+        if let Some(cnid) = open_destination {
+            return match self.with_writable(|wvol| {
+                wvol.rename_replace_open(from_parent.0, &from_name, to_parent.0, &to_name)
+            }) {
+                Ok(kept) => {
+                    if kept {
+                        self.open_files.unlinked(cnid);
+                    }
+                    reply.ok()
+                }
+                Err(e) => reply.error(fuse_errno(&e)),
+            };
         }
         let renamed = self.with_writable(|wvol| {
             let op = if replaces {
@@ -1143,8 +1212,7 @@ impl Filesystem for HfsPlusFilesystem {
         match self.get_read_volume() {
             Ok(holder) => match holder.volume.lookup_cnid(Cnid(cnid)) {
                 Ok(Some(object)) => {
-                    let attr = object_to_attr(&object, holder.volume(), self.expanded_times);
-                    reply.attr(&TTL, &attr);
+                    reply.attr(&TTL, &self.attr_of(&object, holder.volume()));
                 }
                 Ok(None) => reply.error(Errno::ENOENT),
                 Err(e) => reply.error(fuse_errno(&e)),

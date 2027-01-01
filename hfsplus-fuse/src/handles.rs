@@ -110,3 +110,46 @@ impl HandleTable {
         self.entries.lock().unwrap().remove(&token)
     }
 }
+
+/// Which files are open, by CNID, and which of those have lost their last name.
+#[derive(Debug, Default)]
+pub struct OpenCounts {
+    files: Mutex<HashMap<u32, (u32, bool)>>,
+}
+
+impl OpenCounts {
+    /// Record one more open of `cnid`.
+    pub fn opened(&self, cnid: u32) {
+        self.files.lock().unwrap().entry(cnid).or_default().0 += 1;
+    }
+
+    /// Record a close. Returns `true` if the file is now due for deletion.
+    pub fn closed(&self, cnid: u32) -> bool {
+        let mut files = self.files.lock().unwrap();
+        let Some(entry) = files.get_mut(&cnid) else {
+            return false;
+        };
+        entry.0 -= 1;
+        if entry.0 > 0 {
+            return false;
+        }
+        files.remove(&cnid).is_some_and(|(_, unlinked)| unlinked)
+    }
+
+    /// Whether `cnid` is open.
+    pub fn is_open(&self, cnid: u32) -> bool {
+        self.files.lock().unwrap().contains_key(&cnid)
+    }
+
+    /// Record that the open file `cnid` has no name left.
+    pub fn unlinked(&self, cnid: u32) {
+        if let Some(entry) = self.files.lock().unwrap().get_mut(&cnid) {
+            entry.1 = true;
+        }
+    }
+
+    /// Whether `cnid` is open with no name left.
+    pub fn is_unlinked(&self, cnid: u32) -> bool {
+        self.files.lock().unwrap().get(&cnid).is_some_and(|e| e.1)
+    }
+}

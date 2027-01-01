@@ -625,3 +625,27 @@ fn copy_file_range_copies_data() {
         assert_eq!(&contents[2..10], b"ME_12345", "copied data at offset 2");
     });
 }
+
+#[test]
+fn an_open_file_outlives_its_name() {
+    use std::os::unix::fs::{FileExt, MetadataExt};
+
+    with_writable_mount("open_unlinked", |mp| {
+        let path = mp.join("doomed");
+        std::fs::write(&path, b"before").expect("create");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("open");
+
+        std::fs::remove_file(&path).expect("unlink while open");
+        assert!(!path.exists());
+        assert_eq!(file.metadata().expect("fstat").nlink(), 0);
+
+        file.write_all_at(b"after!", 6).expect("write");
+        let mut buf = [0; 12];
+        file.read_exact_at(&mut buf, 0).expect("read");
+        assert_eq!(&buf, b"beforeafter!");
+    });
+}

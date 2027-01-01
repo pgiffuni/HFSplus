@@ -1952,6 +1952,134 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         result
     }
 
+    /// [`Self::unlink`] for a file that is still open.
+    ///
+    /// If this is the file's last name, the file is moved to the private
+    /// metadata folder as `temp<CNID>` instead of being deleted, and `true` is
+    /// returned: call [`Self::remove_orphan`] once it is closed. Otherwise this
+    /// is an ordinary unlink.
+    ///
+    /// Mining reference: `core/hfs_link.c` and `core/hfs_vnops.c`
+    /// `hfs_removefile`, which rename an open-unlinked file the same way.
+    pub fn unlink_open(&mut self, parent: u32, name: &[u16]) -> Result<bool> {
+        self.begin_transaction()?;
+        let result = self.unlink_open_inner(parent, name);
+        if result.is_ok() {
+            self.end_transaction()?;
+        } else {
+            self.abandon_transaction();
+        }
+        result
+    }
+
+    /// [`Self::rename_replace`] when the destination is still open. The return
+    /// value is that of [`Self::unlink_open`] on the destination.
+    pub fn rename_replace_open(
+        &mut self,
+        from_parent: u32,
+        from_name: &[u16],
+        to_parent: u32,
+        to_name: &[u16],
+    ) -> Result<bool> {
+        self.begin_transaction()?;
+        let result = self.unlink_open_inner(to_parent, to_name).and_then(|kept| {
+            self.rename_inner(from_parent, from_name, to_parent, to_name)?;
+            Ok(kept)
+        });
+        if result.is_ok() {
+            self.end_transaction()?;
+        } else {
+            self.abandon_transaction();
+        }
+        result
+    }
+
+    /// Delete the open-unlinked file `cnid`. Does nothing if there is none.
+    pub fn remove_orphan(&mut self, cnid: u32) -> Result<()> {
+        let Some(private) = self.private_file_folder()? else {
+            return Ok(());
+        };
+        let name = orphan_name(cnid);
+        let key = crate::catalog::key::CatalogKey::for_child(Cnid(private), &name);
+        if self.catalog_record_bytes(&key)?.is_none() {
+            return Ok(());
+        }
+        self.unlink(private, &name).map(|_| ())
+    }
+
+    /// Delete every open-unlinked file left behind by a crash or a forced
+    /// unmount, and return how many there were. Apple does this at mount
+    /// (`hfs_remove_orphans`).
+    pub fn remove_orphans(&mut self) -> Result<usize> {
+        let Some(private) = self.private_file_folder()? else {
+            return Ok(0);
+        };
+        let prefix: Vec<u16> = ORPHAN_NAME_PREFIX.encode_utf16().collect();
+        let entries = {
+            use crate::catalog::lookup::Catalog;
+            Catalog::open(
+                &*self.device,
+                &self.header.catalog_file,
+                self.header.block_size,
+                self.header.is_hfsx(),
+            )?
+            .read_dir(Cnid(private))?
+        };
+        let mut removed = 0;
+        for entry in entries {
+            if entry.name.starts_with(&prefix) {
+                self.unlink(private, &entry.name)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// The CNID of the folder that holds hard-link inodes, if it exists.
+    fn private_file_folder(&self) -> Result<Option<u32>> {
+        use crate::catalog::lookup::Catalog;
+
+        let name: Vec<u16> = FILE_HARDLINKS_FOLDER.encode_utf16().collect();
+        let catalog = Catalog::open(
+            &*self.device,
+            &self.header.catalog_file,
+            self.header.block_size,
+            self.header.is_hfsx(),
+        )?;
+        Ok(match catalog.lookup(ROOT_FOLDER_ID, &name)? {
+            Some(crate::catalog::record::CatalogRecord::Folder(f)) => Some(f.folder_id.0),
+            _ => None,
+        })
+    }
+
+    fn unlink_open_inner(&mut self, parent: u32, name: &[u16]) -> Result<bool> {
+        let key = crate::catalog::key::CatalogKey::for_child(Cnid(parent), name);
+        let bytes = self.catalog_record_bytes(&key)?.ok_or(Error::NotFound {
+            what: "catalog entry",
+        })?;
+        let body = Self::record_body_slice(&bytes)
+            .ok_or_else(|| Error::invalid("unlink", "short catalog record"))?;
+        if body.len() != crate::catalog::record::FILE_RECORD_SIZE {
+            return Err(Error::invalid("unlink", "only a file can be held open"));
+        }
+        let record = crate::catalog::record::FileRecord::parse(body)?;
+
+        if !record.is_hard_link() {
+            let private = self.ensure_file_hardlinks_folder()?;
+            self.rename_inner(parent, name, private, &orphan_name(record.file_id.0))?;
+            return Ok(true);
+        }
+        let inode = record
+            .link_reference()
+            .ok_or_else(|| Error::invalid("unlink", "a hard link with no inode"))?;
+        if self.read_file_record(inode.0)?.bsd_info.special > 1 {
+            self.unlink_inner(parent, name)?;
+            return Ok(false);
+        }
+        self.remove_entry(parent, name, true)?;
+        Ok(true)
+    }
+
     fn unlink_inner(&mut self, parent: u32, name: &[u16]) -> Result<u32> {
         let key = crate::catalog::key::CatalogKey::for_child(Cnid(parent), name);
         let bytes = self.catalog_record_bytes(&key)?.ok_or(Error::NotFound {
@@ -1970,6 +2098,12 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     }
 
     fn remove_inner(&mut self, parent: u32, name: &[u16]) -> Result<u32> {
+        self.remove_entry(parent, name, false)
+    }
+
+    /// Remove a name. With `keep_inode`, removing a file's last hard link turns
+    /// its inode into a `temp<CNID>` orphan rather than deleting it.
+    fn remove_entry(&mut self, parent: u32, name: &[u16], keep_inode: bool) -> Result<u32> {
         let parent_cnid = Cnid(parent);
         let object = {
             use crate::catalog::lookup::Catalog;
@@ -2262,7 +2396,22 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
                 let mut inode = self.read_file_record(inode_cnid)?;
                 inode.bsd_info.special = new_count;
 
-                if new_count == 0 {
+                if new_count == 0 && keep_inode {
+                    let inode_name: Vec<u16> = format!("{INODE_NAME_PREFIX}{inode_cnid}")
+                        .encode_utf16()
+                        .collect();
+                    self.rename_inner(
+                        private_folder,
+                        &inode_name,
+                        private_folder,
+                        &orphan_name(inode_cnid),
+                    )?;
+                    let mut orphan = self.read_file_record(inode_cnid)?;
+                    orphan.flags &= !crate::catalog::record::K_HFS_HAS_LINK_CHAIN_MASK;
+                    orphan.bsd_info.special = 0;
+                    orphan.reserved1 = 0;
+                    self.replace_catalog_record(inode_cnid, &orphan)?;
+                } else if new_count == 0 {
                     // Free all data and resource-fork blocks, then remove both
                     // the inode and its thread from the catalog. The inode lived
                     // inside the private hardlinks folder, so that folder's valence
@@ -6748,6 +6897,16 @@ pub const K_TEXT_ENCODING_MAC_UNICODE: u32 = 0;
 /// indirect node. A record named with the bare CNID is not recognised, and the
 /// checker clears its link-chain flag without saying why.
 pub const INODE_NAME_PREFIX: &str = "iNode";
+
+/// Names of open-unlinked files in the private metadata folder, followed by the
+/// CNID. Apple's `HFS_DELETE_PREFIX`.
+pub const ORPHAN_NAME_PREFIX: &str = "temp";
+
+fn orphan_name(cnid: u32) -> Vec<u16> {
+    format!("{ORPHAN_NAME_PREFIX}{cnid}")
+        .encode_utf16()
+        .collect()
+}
 
 /// The prefix Apple gives a directory indirect node's name.
 pub const DIR_INODE_NAME_PREFIX: &str = "dir_";
