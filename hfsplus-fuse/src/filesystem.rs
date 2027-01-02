@@ -243,69 +243,10 @@ impl HfsPlusFilesystem {
         })
     }
 
-    /// Read current file data and merge new data at `offset`, via a fresh
-    /// read-write device. Returns the merged data and invalidates the cache.
-    ///
-    /// Opens one `FileDevice` in read-write mode: first a `Volume` is opened for
-    /// reading the existing content, then a `WritableVolume` for writing. The
-    /// volume is dropped between the two phases so the mutable borrow can
-    /// proceed.
+    /// Write `data` into the file `cnid` at `offset`.
     #[doc(hidden)]
-    pub fn read_modify_write(&self, cnid: u32, offset: u64, data: &[u8]) -> hfsplus::Result<()> {
-        self.read_modify_write_n(cnid, offset, data)?;
-        Ok(())
-    }
-
-    /// Read current file data and merge new data at `offset`, via a fresh
-    /// read-write device. Returns the number of bytes written and invalidates
-    /// the cache.
-    ///
-    /// Opens one `FileDevice` in read-write mode: first a `Volume` is opened for
-    /// reading the existing content, then a `WritableVolume` for writing. The
-    /// volume is dropped between the two phases so the mutable borrow can
-    /// proceed.
-    #[doc(hidden)]
-    pub fn read_modify_write_n(
-        &self,
-        cnid: u32,
-        offset: u64,
-        data: &[u8],
-    ) -> hfsplus::Result<usize> {
-        let mut device = FileDevice::open_writable(&self.image_path)?;
-
-        // Phase 1: read existing content through a read-only Volume.
-        let merged = {
-            let vol = Volume::open(&device)?;
-            let obj = vol.lookup_cnid(Cnid(cnid))?;
-            match &obj {
-                Some(object) => {
-                    let current = vol.read(object, 0, usize::MAX)?;
-                    let end = (offset + data.len() as u64) as usize;
-                    let mut merged = current;
-                    if merged.len() < end {
-                        merged.resize(end, 0);
-                    }
-                    merged[(offset as usize)..end].copy_from_slice(data);
-                    merged
-                }
-                None => return Err(HfsError::NotFound { what: "inode" }),
-            }
-        };
-        // `vol` is dropped here, releasing the shared borrow on `device`.
-
-        let written = merged.len();
-
-        // Phase 2: write merged content through a writable volume.
-        {
-            let mut wvol = WritableVolume::open(&mut device)?;
-            wvol.write_file_contents(cnid, &merged)?;
-        }
-
-        // Invalidate the cached read volume.
-        let mut guard = self.volume.write().unwrap();
-        *guard = None;
-
-        Ok(written)
+    pub fn write_range(&self, cnid: u32, offset: u64, data: &[u8]) -> hfsplus::Result<()> {
+        self.with_writable(|wvol| wvol.write_at(cnid, offset, data))
     }
 
     /// Look up an object by CNID from the cached volume.
@@ -1129,7 +1070,7 @@ impl Filesystem for HfsPlusFilesystem {
         reply: ReplyWrite,
     ) {
         let cnid = inode_to_cnid(ino).0;
-        match self.read_modify_write(cnid, offset, data) {
+        match self.write_range(cnid, offset, data) {
             Ok(()) => reply.written(data.len() as u32),
             Err(e) => reply.error(fuse_errno(&e)),
         }
@@ -1575,11 +1516,9 @@ impl Filesystem for HfsPlusFilesystem {
             return;
         }
 
-        // Perform read-modify-write on the destination: read existing content,
-        // splice in the new data, write back. The result is the destination's
-        // new length, but the reply is the number of bytes copied; the kernel
-        // fails the call with `EIO` if that exceeds what it asked for.
-        if let Err(e) = self.read_modify_write_n(cnid_out.0, offset_out, &data) {
+        // The reply is the number of bytes copied; the kernel fails the call
+        // with `EIO` if that exceeds what it asked for.
+        if let Err(e) = self.write_range(cnid_out.0, offset_out, &data) {
             reply.error(fuse_errno(&e));
             return;
         }

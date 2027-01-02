@@ -121,3 +121,51 @@ fn hundreds_of_extents_grow_shrink_and_free() {
     assert!(free_at_start - free(&path) < 64);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn positioned_writes_are_not_limited_by_the_journal() {
+    let path = std::env::temp_dir().join(format!("write-at-{}.img", std::process::id()));
+    std::fs::File::create(&path)
+        .and_then(|f| f.set_len(64 << 20))
+        .expect("image");
+    let status = Command::new(env!("CARGO_BIN_EXE_hnewfs"))
+        .args(["-J", "-v", "Positioned"])
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("run hnewfs");
+    assert!(status.success());
+
+    // Each of these is larger than the 8 MiB journal.
+    let mut expected = pattern(3072, 0x21);
+    let file = edit(&path, |w| {
+        let file = w.create_file(ROOT, &units("big")).expect("create");
+        w.write_at(file, 0, &expected).expect("write");
+        file
+    });
+
+    // Overwrite across block boundaries, then write past the end.
+    let patch = vec![0xeeu8; 3 * BLOCK];
+    let beyond = expected.len() + 5 * BLOCK + 123;
+    edit(&path, |w| {
+        w.write_at(file, 1000, &patch).expect("overwrite");
+        w.write_at(file, beyond as u64, b"tail").expect("extend");
+        w.write_at(file, 0, b"").expect("empty");
+    });
+    expected[1000..1000 + patch.len()].copy_from_slice(&patch);
+    expected.resize(beyond, 0);
+    expected.extend_from_slice(b"tail");
+    assert!(contents(&path, "big") == expected);
+    check(&path);
+
+    // Shrinking and growing again must not bring old bytes back.
+    edit(&path, |w| {
+        w.truncate_file(file, 500).expect("shrink");
+        w.truncate_file(file, 12 << 20).expect("grow");
+    });
+    expected.truncate(500);
+    expected.resize(12 << 20, 0);
+    assert!(contents(&path, "big") == expected);
+    check(&path);
+    let _ = std::fs::remove_file(&path);
+}

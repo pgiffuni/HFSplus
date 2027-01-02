@@ -1425,6 +1425,96 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         self.replace_catalog_record(cnid, &record)
     }
 
+    /// Write `data` into the file `cnid` at `offset`, growing it as needed.
+    ///
+    /// Only the blocks that receive bytes are written. File contents go
+    /// straight to the device and the journal records the metadata alone, as
+    /// HFS+ journaling does, so the size of a write is not bounded by the size
+    /// of the journal.
+    pub fn write_at(&mut self, cnid: u32, offset: u64, data: &[u8]) -> Result<()> {
+        self.begin_transaction()?;
+        let result = self.write_at_inner(cnid, offset, data);
+        if result.is_ok() {
+            self.end_transaction()?;
+        } else {
+            self.abandon_transaction();
+        }
+        result
+    }
+
+    fn write_at_inner(&mut self, cnid: u32, offset: u64, data: &[u8]) -> Result<()> {
+        let mut record = self.read_file_record(cnid)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::overflow("write range"))?;
+
+        // A compressed file can only be rewritten as a whole.
+        if record.has_attributes() {
+            let obj = Object::from_record(
+                Vec::new(),
+                crate::catalog::record::CatalogRecord::File(Box::new(record)),
+                self.header.has_expanded_times(),
+            )
+            .expect("a file record becomes an object");
+            let contents = Volume::open(&*self.device)?.try_decompress(&obj)?;
+            if let Some(mut contents) = contents {
+                let end = usize::try_from(end).map_err(|_| Error::overflow("write range"))?;
+                if contents.len() < end {
+                    contents.resize(end, 0);
+                }
+                contents[offset as usize..end].copy_from_slice(data);
+                return self.reencode_compressed_file(cnid, &contents);
+            }
+        }
+
+        let block_size = u64::from(self.header.block_size);
+        let needed = end.div_ceil(block_size);
+        if needed > u64::from(record.data_fork.total_blocks) {
+            let extra = needed - u64::from(record.data_fork.total_blocks);
+            let extra = usize::try_from(extra).map_err(|_| Error::overflow("write range"))?;
+            self.grow_fork(cnid, &mut record, extra)?;
+        }
+        // New blocks hold whatever was there before, so a gap between the old
+        // end and the write must be cleared.
+        let old_len = record.data_fork.logical_size;
+        if offset > old_len {
+            self.zero_range(cnid, &record, old_len, offset)?;
+        }
+        self.write_fork_range(cnid, &record, offset, data)?;
+
+        record.data_fork.logical_size = old_len.max(end);
+        self.touch_record(&mut record)?;
+        self.replace_catalog_record(cnid, &record)
+    }
+
+    /// Put `data` at byte `offset` of a data fork whose blocks already cover it,
+    /// with one device write per extent.
+    fn write_fork_range(
+        &mut self,
+        cnid: u32,
+        record: &FileRecord,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        let block_size = u64::from(self.header.block_size);
+        let end = offset + data.len() as u64;
+        let mut start = 0u64;
+        for extent in self.fork_extents(cnid, ExtentKey::DATA_FORK, &record.data_fork)? {
+            let next = start + u64::from(extent.block_count) * block_size;
+            let (from, to) = (start.max(offset), next.min(end));
+            if from < to {
+                let at = u64::from(extent.start_block) * block_size + (from - start);
+                self.device
+                    .write_at(at, &data[(from - offset) as usize..(to - offset) as usize])?;
+            }
+            start = next;
+        }
+        Ok(())
+    }
+
     /// Replace the resource fork of the file at `cnid` with `data`.
     ///
     /// Replaces the entire contents of the resource fork, growing or shrinking
@@ -4698,24 +4788,16 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// [`fork_blocks`] walks extents, which are sized by total allocation blocks
     /// rather than logical size.
     fn zero_range(&mut self, cnid: u32, record: &FileRecord, start: u64, end: u64) -> Result<()> {
-        let block_size = u64::from(self.header.block_size);
-        let blocks = self.fork_blocks(&record.data_fork, cnid, ExtentKey::DATA_FORK)?;
-
-        for (i, block) in blocks.iter().enumerate() {
-            let block_start = i as u64 * block_size;
-            let block_end = block_start + block_size;
-
-            if block_end <= start || block_start >= end {
-                continue;
-            }
-
-            let within_start = block_start.max(start) - block_start;
-            let within_end = block_end.min(end) - block_start;
-            let zeros = vec![0u8; (within_end - within_start) as usize];
-            let at = u64::from(*block) * block_size + within_start;
-            self.journal_write(at, &zeros)?;
+        // Written in pieces, so a large gap does not need a large buffer.
+        let zeros = vec![0u8; 1 << 16];
+        let end =
+            end.min(u64::from(record.data_fork.total_blocks) * u64::from(self.header.block_size));
+        let mut at = start;
+        while at < end {
+            let len = (end - at).min(zeros.len() as u64);
+            self.write_fork_range(cnid, record, at, &zeros[..len as usize])?;
+            at += len;
         }
-
         Ok(())
     }
 

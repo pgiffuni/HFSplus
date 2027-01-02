@@ -328,7 +328,7 @@ fn writable_write_to_file_round_trips() {
     // Write new content at offset 0. The file preserves its original length
     // beyond the written range (FUSE write semantics).
     let new_data = b"HELLO";
-    let result = fs.read_modify_write(cnid, 0, new_data);
+    let result = fs.write_range(cnid, 0, new_data);
     assert!(result.is_ok(), "write failed: {:?}", result.err());
 
     // Read back through a fresh volume.
@@ -351,7 +351,7 @@ fn writable_write_to_file_round_trips() {
     );
 
     // Restore original content.
-    let _ = fs.read_modify_write(cnid, 0, &original);
+    let _ = fs.write_range(cnid, 0, &original);
 
     let _ = std::fs::remove_file(&copy);
 }
@@ -417,7 +417,7 @@ fn writable_truncate_file_grows() {
     // Restore original content.
     fs.with_writable(|wvol| wvol.truncate_file(cnid, original_len as u64))
         .ok();
-    let _ = fs.read_modify_write(cnid, 0, &original);
+    let _ = fs.write_range(cnid, 0, &original);
 
     let _ = std::fs::remove_file(&copy);
 }
