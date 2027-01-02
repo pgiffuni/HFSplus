@@ -377,6 +377,7 @@ impl ExtentKey {
     pub fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
         self.file_id
             .cmp(&other.file_id)
+            .then_with(|| self.fork_type.cmp(&other.fork_type))
             .then_with(|| self.start_block.cmp(&other.start_block))
     }
 }

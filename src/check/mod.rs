@@ -579,6 +579,7 @@ pub fn fork_blocks<D: crate::blockdev::BlockDevice + ?Sized>(
     vol: &Volume<'_, D>,
     fork: &crate::format::fork::ForkData,
     cnid: u32,
+    fork_type: u8,
 ) -> Result<(Vec<u32>, u32)> {
     let mut blocks = Vec::new();
     let mut total = 0u32;
@@ -601,16 +602,9 @@ pub fn fork_blocks<D: crate::blockdev::BlockDevice + ?Sized>(
             header.is_hfsx(),
         )?);
         let mut seen = total;
-        // Bounded by the fork's own block count, so a corrupt tree cannot make
-        // this loop forever.
-        let mut guard = 0;
         while u64::from(seen) < u64::from(fork.total_blocks) {
-            guard += 1;
-            if guard > 64 {
-                return Err(Error::overflow("overflow extent groups"));
-            }
             let Some(group) = tree
-                .find_group(ExtentKey::DATA_FORK, cnid, seen)
+                .find_group(fork_type, cnid, seen)
                 .map_err(|e| Error::invalid("extents overflow tree", e.to_string()))?
             else {
                 break;
@@ -673,7 +667,7 @@ pub fn check<D: crate::blockdev::BlockDevice + ?Sized>(
         if special.logical_size == 0 && special.total_blocks == 0 {
             continue;
         }
-        let (blocks, described) = fork_blocks(vol, special, 0)?;
+        let (blocks, described) = fork_blocks(vol, special, 0, ExtentKey::DATA_FORK)?;
         referenced.extend(blocks);
         let _ = name;
         match special.validate(u64::from(described), header.block_size) {
@@ -704,11 +698,14 @@ pub fn check<D: crate::blockdev::BlockDevice + ?Sized>(
             CatalogRecord::File(f) => {
                 let cnid = f.file_id.0;
                 highest_cnid = highest_cnid.max(cnid);
-                for fork in [&f.data_fork, &f.resource_fork] {
+                for (fork_type, fork) in [
+                    (ExtentKey::DATA_FORK, &f.data_fork),
+                    (ExtentKey::RESOURCE_FORK, &f.resource_fork),
+                ] {
                     if fork.logical_size == 0 && fork.total_blocks == 0 {
                         continue;
                     }
-                    let (blocks, described) = fork_blocks(vol, fork, cnid)?;
+                    let (blocks, described) = fork_blocks(vol, fork, cnid, fork_type)?;
                     referenced.extend(blocks);
                     // Apple's two inequalities, checked against the blocks the
                     // extents really describe rather than against `total_blocks`

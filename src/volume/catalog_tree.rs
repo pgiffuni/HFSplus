@@ -150,7 +150,7 @@ impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
             let Some((parent, above)) = path.split_last() else {
                 // An empty attributes tree has no root; an empty catalog, which
                 // never happens on a sound volume, is a single empty leaf.
-                if self.tree == Tree::Attributes {
+                if self.tree != Tree::Catalog {
                     self.write_btree_header_u16(TREE_DEPTH_OFFSET, 0)?;
                     self.write_btree_header_u32(ROOT_NODE_OFFSET, 0)?;
                     self.write_btree_header_u32(FIRST_LEAF_OFFSET, 0)?;
@@ -290,6 +290,10 @@ impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
                         Ordering::Greater => std::cmp::Ordering::Greater,
                     }
                 })
+            }
+            Tree::Extents => {
+                let parse = |record: &[u8]| crate::btree::key::ExtentKey::from_record(record);
+                search(records, &parse(key)?, parse, |a, b| a.cmp_key(b))
             }
             Tree::Attributes => {
                 // `maxKeyLength` of the attributes tree.

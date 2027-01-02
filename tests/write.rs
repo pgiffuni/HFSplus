@@ -4736,13 +4736,25 @@ fn truncating_a_file_with_overflow_extents_deletes_the_records() {
     let total_bytes = (block_count * block_size) as usize;
     let test_data = vec![0xCDu8; total_bytes];
 
-    // Write enough data to create an overflow group.
+    // Grow it a block at a time, with another file taking the block after it
+    // each time, so that every block is its own extent.
     {
         let mut dev = FileDevice::open_writable(&path).expect("open writable");
         let mut writable = WritableVolume::open(&mut dev).expect("open for mutation");
-        writable
-            .write_file_contents(cnid, &test_data)
-            .expect("write with overflow");
+        writable.truncate_file(cnid, 0).expect("start empty");
+        let root = 2;
+        let spacer = writable
+            .create_file(root, &units("spacer"))
+            .expect("spacer");
+        for n in 1..=block_count as usize {
+            let bytes = n * block_size as usize;
+            writable
+                .write_file_contents(cnid, &test_data[..bytes])
+                .expect("grow");
+            writable
+                .write_file_contents(spacer, &vec![1u8; bytes])
+                .expect("space");
+        }
         dev.sync().expect("flush");
     }
 
