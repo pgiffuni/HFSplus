@@ -111,7 +111,18 @@ impl<'a, D: BlockDevice + ?Sized> AttributesFile<'a, D> {
         let max_key = self.tree.header().max_key_length as usize;
         let total_nodes = self.tree.header().total_nodes;
         let last_leaf = self.tree.header().last_leaf_node;
-        let mut node_num = self.tree.header().first_leaf_node;
+        let first = AttrKey {
+            file_id: cnid,
+            start_block: 0,
+            name: String::new(),
+        };
+        let leaf = self.tree.leaf_for(|record| {
+            let key = AttrKey::from_record(record, max_key)?;
+            Ok(AttrKey::compare(&key, &first).is_gt())
+        })?;
+        let Some(mut node_num) = leaf else {
+            return Ok(Vec::new());
+        };
         let mut budget = total_nodes;
 
         // A fragmented attribute is several records: the first names the fork and

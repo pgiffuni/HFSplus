@@ -180,6 +180,8 @@ fn synthetic_extents_tree(node_size: usize, records: &[(u32, u32, ExtentRecord)]
     put_u16(&mut image, hdr_rec + 20, 516); // maxKeyLength, kHFSPlusAttrKeyMaximumLength
     put_u32(&mut image, hdr_rec + 22, 2); // totalNodes
     put_u32(&mut image, hdr_rec + 26, 1); // freeNodes
+    put_u16(&mut image, hdr_rec, 1); // treeDepth
+    put_u32(&mut image, hdr_rec + 2, 1); // rootNode
     put_u32(&mut image, hdr_rec + 6, records.len() as u32); // leafRecords
     put_u32(&mut image, hdr_rec + 10, 1); // firstLeafNode
     put_u32(&mut image, hdr_rec + 14, 1); // lastLeafNode

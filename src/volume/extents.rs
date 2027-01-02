@@ -10,7 +10,6 @@
 
 use super::{Tree, WritableVolume};
 use crate::blockdev::BlockDeviceMut;
-use crate::btree::header::{FIRST_LEAF_OFFSET, TOTAL_NODES_OFFSET};
 use crate::btree::key::{split_extent_record, ExtentKey};
 use crate::error::{Error, Result};
 use crate::format::extents::{ExtentDescriptor, ExtentRecord};
@@ -24,24 +23,22 @@ impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
         if self.header.extents_file.logical_size == 0 {
             return Ok(Vec::new());
         }
+        let first = ExtentKey {
+            file_id: cnid,
+            fork_type,
+            start_block: 0,
+        }
+        .to_record();
         self.in_tree(Tree::Extents, |v| {
-            let total = v.btree_header_u32(TOTAL_NODES_OFFSET)?;
-            let mut num = v.btree_header_u32(FIRST_LEAF_OFFSET)?;
             let mut out = Vec::new();
-            for _ in 0..total {
-                if num == 0 || num >= total {
-                    break;
+            v.records_from(&first, |record| {
+                let key = ExtentKey::from_record(&record)?;
+                let ours = key.file_id == cnid && key.fork_type == fork_type;
+                if ours {
+                    out.push(record);
                 }
-                let node = v.read_catalog_node(num)?;
-                for i in 0..usize::from(crate::btree::node::num_records(&node)?) {
-                    let record = Self::record_at(&node, i)?;
-                    let key = ExtentKey::from_record(&record)?;
-                    if key.file_id == cnid && key.fork_type == fork_type {
-                        out.push(record);
-                    }
-                }
-                num = u32::from_be_bytes([node[0], node[1], node[2], node[3]]);
-            }
+                Ok(ours)
+            })?;
             Ok(out)
         })
     }

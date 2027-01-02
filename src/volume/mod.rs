@@ -4949,24 +4949,22 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         if self.header.attributes_file.logical_size == 0 {
             return Ok(Vec::new());
         }
+        let first = AttrKeyOf {
+            file_id: cnid,
+            start_block: 0,
+            name: String::new(),
+        }
+        .to_record()?;
         self.in_attributes_tree(|v| {
-            let total = v.btree_header_u32(crate::btree::header::TOTAL_NODES_OFFSET)?;
-            let mut num = v.btree_header_u32(crate::btree::header::FIRST_LEAF_OFFSET)?;
             let mut out = Vec::new();
-            for _ in 0..total {
-                if num == 0 || num >= total {
-                    break;
+            v.records_from(&first, |record| {
+                let key = AttrKeyOf::from_record(&record, 266)?;
+                let ours = key.file_id == cnid;
+                if ours {
+                    out.push((key, record));
                 }
-                let node = v.read_catalog_node(num)?;
-                for i in 0..usize::from(crate::btree::node::num_records(&node)?) {
-                    let record = Self::record_at(&node, i)?;
-                    let key = AttrKeyOf::from_record(&record, 266)?;
-                    if key.file_id == cnid {
-                        out.push((key, record));
-                    }
-                }
-                num = u32::from_be_bytes([node[0], node[1], node[2], node[3]]);
-            }
+                Ok(ours)
+            })?;
             Ok(out)
         })
     }

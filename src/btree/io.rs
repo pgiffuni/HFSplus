@@ -189,6 +189,61 @@ impl<'a, D: BlockDevice + ?Sized> BTreeFile<'a, D> {
         Node::parse(bytes, self.node_size())
     }
 
+    /// The leaf where a walk over the keys from some target on should start,
+    /// found by descending from the root. `is_past` says whether a record's key
+    /// sorts after the target. `None` for a tree with no records.
+    pub(crate) fn leaf_for(&self, is_past: impl Fn(&[u8]) -> Result<bool>) -> Result<Option<u32>> {
+        use crate::btree::node::{NodeKind, NODE_MAX_DEPTH};
+
+        if self.header.leaf_records == 0 {
+            return Ok(None);
+        }
+        let mut node_num = self.header.root_node;
+        for _ in 0..=NODE_MAX_DEPTH {
+            let bytes = self.read_node_bytes(node_num)?;
+            let node = self.parse_node(&bytes)?;
+            match node.kind() {
+                NodeKind::Leaf => return Ok(Some(node_num)),
+                NodeKind::Index => {}
+                other => {
+                    return Err(Error::invalid(
+                        "index node",
+                        format!("node {node_num} has kind {other:?} during descent"),
+                    ))
+                }
+            }
+
+            // The last child whose key is not past the target, else the first.
+            let (mut lo, mut hi) = (0, node.num_records());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if is_past(node.record(mid)?)? {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            let record = node.record(lo.saturating_sub(1))?;
+            // The child follows the key, which is padded to an even length.
+            let child = record
+                .get(..2)
+                .map(|n| (2 + usize::from(u16::from_be_bytes([n[0], n[1]]))).next_multiple_of(2))
+                .and_then(|at| record.get(at..at + 4))
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| {
+                    Error::invalid(
+                        "index record",
+                        format!("node {node_num} has one with no child"),
+                    )
+                })?;
+            node_num = u32::from_be_bytes(child);
+        }
+        Err(Error::invalid(
+            "tree depth",
+            "descent exceeded the depth limit",
+        ))
+    }
+
     /// The device byte offset at which node `node_num` begins.
     pub fn node_offset(&self, node_num: u32) -> Result<u64> {
         if node_num >= self.header.total_nodes {

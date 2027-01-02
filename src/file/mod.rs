@@ -275,10 +275,18 @@ impl<'a, D: BlockDevice + ?Sized> TreeOverflow<'a, D> {
         use crate::btree::key::split_extent_record;
 
         let header = self.extents_tree.header();
-        if header.leaf_records == 0 {
+        let target = crate::btree::key::ExtentKey {
+            file_id,
+            fork_type,
+            start_block,
+        };
+        let leaf = self.extents_tree.leaf_for(|record| {
+            let key = crate::btree::key::ExtentKey::from_record(record)?;
+            Ok(key.cmp_key(&target).is_gt())
+        })?;
+        let Some(mut node_num) = leaf else {
             return Ok(None);
-        }
-        let mut node_num = header.first_leaf_node;
+        };
         let mut budget = header.total_nodes;
         while budget > 0 {
             budget -= 1;

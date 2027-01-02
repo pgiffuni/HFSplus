@@ -268,6 +268,36 @@ impl<D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'_, D> {
         Ok((path, num))
     }
 
+    /// Hand `keep` each leaf record of the current tree from `key` on, in order,
+    /// until it returns `false`.
+    pub(super) fn records_from(
+        &self,
+        key: &[u8],
+        mut keep: impl FnMut(Vec<u8>) -> Result<bool>,
+    ) -> Result<()> {
+        if self.btree_header_u16(TREE_DEPTH_OFFSET)? == 0 {
+            return Ok(());
+        }
+        let total = self.btree_header_u32(TOTAL_NODES_OFFSET)?;
+        let (_, mut num) = self.tree_path(key)?;
+        let mut node = self.read_catalog_node(num)?;
+        let mut skip = self.position(&records_of(&node)?, key)?.0;
+        for _ in 0..total {
+            for record in records_of(&node)?.into_iter().skip(skip) {
+                if !keep(record)? {
+                    return Ok(());
+                }
+            }
+            skip = 0;
+            num = link(&node, 0);
+            if num == 0 || num >= total {
+                break;
+            }
+            node = self.read_catalog_node(num)?;
+        }
+        Ok(())
+    }
+
     /// How many of `records` sort before `key`, and whether the next equals it.
     fn position(&self, records: &[Vec<u8>], key: &[u8]) -> Result<(usize, bool)> {
         match self.tree {

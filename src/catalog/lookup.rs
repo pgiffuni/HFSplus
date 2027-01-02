@@ -507,6 +507,18 @@ impl<'a, D: BlockDevice + ?Sized> Catalog<'a, D> {
         Ok(child)
     }
 
+    /// The leaf holding the first record under `parent_id`: its thread record,
+    /// whose empty name sorts before any child's.
+    fn first_leaf_of(&self, parent_id: Cnid) -> Result<Option<u32>> {
+        let first = CatalogKey::for_child(parent_id, &[]);
+        self.tree.leaf_for(|record| {
+            let (key, _) = split_record(record).ok_or_else(|| {
+                Error::invalid("catalog index record", "key could not be decoded")
+            })?;
+            Ok(self.compare_keys(&key, &first) == Ordering::Greater)
+        })
+    }
+
     /// Scan the children of `parent_id` in catalog order.
     ///
     /// Mining reference: Apple `core/hfs_catalog.c` `cat_getdirentries`, which
@@ -521,14 +533,11 @@ impl<'a, D: BlockDevice + ?Sized> Catalog<'a, D> {
     ) -> Result<Vec<CatalogEntry>> {
         let mut out = Vec::new();
         let header = self.tree.header();
-        if header.leaf_records == 0 {
+        let Some(mut node_num) = self.first_leaf_of(parent_id)? else {
             return Ok(out);
-        }
-
-        let mut node_num = header.first_leaf_node;
+        };
         // Bounded so that a corrupt link chain cannot spin forever.
         let mut budget = header.total_nodes;
-        let mut entered = false;
 
         while budget > 0 {
             budget -= 1;
@@ -548,7 +557,6 @@ impl<'a, D: BlockDevice + ?Sized> Catalog<'a, D> {
                     }
                     continue;
                 }
-                entered = true;
                 let Ok(parsed) = parse_record(body) else {
                     continue;
                 };
@@ -575,7 +583,6 @@ impl<'a, D: BlockDevice + ?Sized> Catalog<'a, D> {
             node_num = node.descriptor().f_link;
         }
 
-        let _ = entered;
         Ok(out)
     }
 
@@ -600,14 +607,13 @@ impl<'a, D: BlockDevice + ?Sized> Catalog<'a, D> {
         limit: usize,
     ) -> Result<(Vec<DirEntry>, DirCursor)> {
         let header = self.tree.header();
-        if header.leaf_records == 0 {
-            return Ok((Vec::new(), cursor));
-        }
-
-        let mut node_num = if cursor.node == 0 {
-            header.first_leaf_node
+        let start = if cursor.node == 0 {
+            self.first_leaf_of(parent_id)?
         } else {
-            cursor.node
+            Some(cursor.node)
+        };
+        let Some(mut node_num) = start.filter(|_| header.leaf_records > 0) else {
+            return Ok((Vec::new(), cursor));
         };
         let mut index = cursor.index;
         let last = header.last_leaf_node;
