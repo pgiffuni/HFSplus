@@ -566,6 +566,25 @@ pub fn metadata_blocks(
     Ok(blocks)
 }
 
+/// Add the blocks of one extent of a volume of `limit` blocks.
+///
+/// A damaged record can claim billions. Stop one block past the end of the
+/// volume, which is enough to report it, and once the list is already longer
+/// than two whole volumes.
+fn push_extent(
+    blocks: &mut Vec<u32>,
+    extent: &crate::format::extents::ExtentDescriptor,
+    limit: u32,
+) {
+    let room = limit.saturating_sub(extent.start_block).saturating_add(1);
+    if blocks.len() as u64 <= 2 * u64::from(limit) {
+        let end = extent
+            .start_block
+            .saturating_add(extent.block_count.min(room));
+        blocks.extend(extent.start_block..end);
+    }
+}
+
 /// Every allocation block a fork's extents describe, inline and overflow.
 ///
 /// A fork keeps at most `kHFSPlusExtentDensity` (8) extents inline and the rest
@@ -584,11 +603,9 @@ pub fn fork_blocks<D: crate::blockdev::BlockDevice + ?Sized>(
     let mut blocks = Vec::new();
     let mut total = 0u32;
 
+    let limit = vol.header().total_blocks;
     for extent in fork.extents.raw.iter() {
-        blocks.reserve(extent.block_count as usize);
-        for offset in 0..extent.block_count {
-            blocks.push(extent.start_block + offset);
-        }
+        push_extent(&mut blocks, extent, limit);
         total = total.saturating_add(extent.block_count);
     }
 
@@ -614,9 +631,7 @@ pub fn fork_blocks<D: crate::blockdev::BlockDevice + ?Sized>(
                 break;
             }
             for extent in group.raw.iter() {
-                for offset in 0..extent.block_count {
-                    blocks.push(extent.start_block + offset);
-                }
+                push_extent(&mut blocks, extent, limit);
             }
             seen = seen.saturating_add(group_total as u32);
             total = total.saturating_add(group_total as u32);

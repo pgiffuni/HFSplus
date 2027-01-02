@@ -1359,3 +1359,33 @@ fn a_stale_btree_node_map_is_reported_and_agrees_with_the_independent_checker() 
         "the independent checker must report the same thing:\n{text}"
     );
 }
+
+/// Found by fuzzing: the checker listed every block a damaged extent claimed,
+/// and ran out of memory.
+#[test]
+fn an_extent_claiming_billions_of_blocks_is_reported() {
+    let mut device = hfsplus::blockdev::MemoryDevice::zeroed(2 << 20);
+    hfsplus::format::writer::format_volume(
+        &mut device,
+        "Huge",
+        2 << 20,
+        4096,
+        4096,
+        false,
+        false,
+        None,
+        0,
+        0,
+        0o022,
+    )
+    .expect("format");
+    // The first extent's blockCount of the volume header's catalog fork.
+    let at = 1024 + 272 + 16 + 4;
+    device.as_mut_slice()[at..at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    let Ok(volume) = hfsplus::volume::Volume::open(&device) else {
+        return;
+    };
+    if let Ok(report) = hfsplus::check::check(&volume, None) {
+        assert!(!report.is_clean());
+    }
+}

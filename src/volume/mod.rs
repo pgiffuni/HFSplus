@@ -2702,7 +2702,8 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         self.read_folder_record(parent)?;
         // Check first: promoting the target must not happen for a doomed link.
         let link_key = CatalogKey::for_child(Cnid(parent), name);
-        if self.catalog_record_bytes(&link_key)?.is_some() {
+        // Folded: on a case-insensitive volume `A` is taken when `a` exists.
+        if self.catalog_record_bytes_folded(&link_key)?.is_some() {
             return Err(Error::invalid("link", "the name already exists"));
         }
         // As Apple's `hfs_vnop_link`: a device node keeps its device number in

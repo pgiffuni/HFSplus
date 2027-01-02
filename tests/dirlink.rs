@@ -290,3 +290,18 @@ fn a_device_node_cannot_be_hard_linked() {
     with(path, |vol| assert!(get(vol, 2, "disk2").is_none()));
     fsck(path);
 }
+
+#[test]
+fn a_hard_link_cannot_take_a_name_differing_only_in_case() {
+    let fixture = fixture("folded-link", &[]);
+    let path = &fixture.path;
+    edit(path, |w| {
+        let file = w.create_file(2, &units("a")).expect("create");
+        assert!(w.create_hard_link(2, &units("A"), file).is_err());
+    });
+    with(path, |vol| {
+        let report = hfsplus::check::check(vol, None).expect("check");
+        assert!(report.is_clean(), "{:?}", report.describe());
+    });
+    fsck(path);
+}

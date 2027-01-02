@@ -160,6 +160,12 @@ impl<'a, D: BlockDevice + ?Sized> ForkReader<'a, D> {
         if size > limit as u64 {
             return Err(Error::out_of_range("fork logical size", size, limit as u64));
         }
+        // The limit may itself come from the disk. A fork read whole cannot be
+        // larger than what it is stored on.
+        let device_len = self.device.len()?;
+        if size > device_len {
+            return Err(Error::out_of_range("fork logical size", size, device_len));
+        }
         self.read(0, size as usize)
     }
 
