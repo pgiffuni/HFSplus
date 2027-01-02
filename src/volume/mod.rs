@@ -2705,13 +2705,15 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         if self.catalog_record_bytes(&link_key)?.is_some() {
             return Err(Error::invalid("link", "the name already exists"));
         }
-        let private_folder = self.ensure_file_hardlinks_folder()?;
+        // As Apple's `hfs_vnop_link`: a device node keeps its device number in
+        // the field an inode needs for its link count.
         let kind = self.read_file_record(target)?.bsd_info.file_mode & 0o170000;
         if kind == crate::catalog::record::S_IFCHR || kind == crate::catalog::record::S_IFBLK {
-            return Err(Error::unsupported(
-                "hard links to device nodes: the device number and link count share a field",
-            ));
+            return Err(Error::NotPermitted {
+                what: "hard link to a device node",
+            });
         }
+        let private_folder = self.ensure_file_hardlinks_folder()?;
         let record = self.read_file_record(target)?;
         if record.is_hard_link() || record.is_dir_link() {
             return Err(Error::invalid(

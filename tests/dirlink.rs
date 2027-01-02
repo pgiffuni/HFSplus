@@ -272,3 +272,21 @@ fn renames_keep_the_tree_free_of_loops() {
     fsck(&f.path);
     assert_eq!(link_count(&f.path, f.docs), 2);
 }
+
+#[test]
+fn a_device_node_cannot_be_hard_linked() {
+    let fixture = fixture("device-link", &[]);
+    let path = &fixture.path;
+    edit(path, |w| {
+        let node = w
+            .create_special(2, &units("disk"), 0o060600, 0x0102)
+            .expect("mknod");
+        let refused = w.create_hard_link(2, &units("disk2"), node);
+        assert!(
+            matches!(refused, Err(hfsplus::error::Error::NotPermitted { .. })),
+            "{refused:?}"
+        );
+    });
+    with(path, |vol| assert!(get(vol, 2, "disk2").is_none()));
+    fsck(path);
+}

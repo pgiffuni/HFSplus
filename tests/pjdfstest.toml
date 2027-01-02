@@ -12,3 +12,21 @@ posix_fallocate = {}
 naptime = 1
 # Remounting the image under test is not supported by this harness.
 allow_remount = false
+# HFS+ cannot hard-link a device node (Apple returns EPERM): the device number
+# and the link count share a field.
+expected_failures = [
+    "link::changed_ctime_success::block",
+    "link::changed_ctime_success::char",
+    "link::remove_link::block",
+    "link::remove_link::char",
+    "link::share_metadata::block",
+    "link::share_metadata::char",
+    "rename::preserve_metadata::block",
+    "rename::preserve_metadata::char",
+    "rename::to_multiply_linked::block",
+    "rename::to_multiply_linked::char",
+    "unlink::unchanged_ctime_failed::block",
+    "unlink::unchanged_ctime_failed::char",
+    "unlink::update_ctime_success::block",
+    "unlink::update_ctime_success::char",
+]

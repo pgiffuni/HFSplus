@@ -20,6 +20,7 @@ pub fn errno_of(error: &HfsError) -> Errno {
         HfsError::OutOfRange { .. } => Errno::EIO,
         HfsError::NoSpace { .. } => Errno::ENOSPC,
         HfsError::ReadOnly => Errno::EROFS,
+        HfsError::NotPermitted { .. } => Errno::EPERM,
         HfsError::Unsupported { .. } => Errno::EOPNOTSUPP,
         HfsError::BadSignature { .. } => Errno::EIO,
         HfsError::BadVersion { .. } => Errno::EIO,

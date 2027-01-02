@@ -135,6 +135,14 @@ pub enum Error {
         /// What was asked for.
         what: String,
     },
+
+    /// An operation HFS+ never permits on this kind of object.
+    ///
+    /// Used where Apple's code would `return (EPERM)`.
+    NotPermitted {
+        /// What was refused.
+        what: &'static str,
+    },
 }
 
 impl Error {
@@ -220,6 +228,7 @@ impl fmt::Display for Error {
                 "no space: {requested} blocks requested, {available} free"
             ),
             Error::ReadOnly => write!(f, "filesystem opened read-only"),
+            Error::NotPermitted { what } => write!(f, "not permitted: {what}"),
             Error::Unsupported { what } => {
                 write!(f, "not supported: {what}")
             }
