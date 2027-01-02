@@ -3344,63 +3344,11 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// differing only in case is the same key to the tree, so a rename between two
     /// spellings is a re-key rather than a move, and no amount of comparing names
     /// as strings can tell it from a genuine collision.
-    ///
-    /// `CatalogKey::from_record(&key.to_record(), max)` is deliberate: it goes
-    /// through the same bytes the tree stores, so the search key is the key the
-    /// caller asked for rather than a reconstruction of it. That the round trip is
-    /// exact is asserted by `a_key_survives_being_encoded_and_decoded_again`.
     fn catalog_record_bytes_folded(
         &self,
         key: &crate::catalog::key::CatalogKey,
     ) -> Result<Option<Vec<u8>>> {
-        use crate::btree::io::BTreeFile;
-        use crate::btree::node::NodeKind;
-        use crate::catalog::key::CatalogKey;
-        use crate::catalog::lookup::split_record;
-        use crate::unicode::Ordering;
-
-        let bt = BTreeFile::open(
-            &*self.device,
-            &self.header.catalog_file,
-            self.header.block_size,
-            self.header.is_hfsx(),
-        )?;
-        let incoming =
-            CatalogKey::from_record(&key.to_record(), usize::from(bt.header().max_key_length))?;
-        let catalog = crate::catalog::lookup::Catalog::open(
-            &*self.device,
-            &self.header.catalog_file,
-            self.header.block_size,
-            self.header.is_hfsx(),
-        )?;
-        let btree_header = *bt.header();
-        let mut node_num = btree_header.first_leaf_node;
-        let mut budget = btree_header.total_nodes;
-        while budget > 0 && node_num != 0 {
-            budget -= 1;
-            let bytes = bt.read_node_bytes(node_num)?;
-            let node = bt.parse_node(&bytes)?;
-            if node.kind() != NodeKind::Leaf {
-                break;
-            }
-            for index in 0..node.num_records() {
-                let record = node.record(index)?;
-                let Some((existing, _)) = split_record(record) else {
-                    continue;
-                };
-                if catalog.compare_keys(&existing, &incoming) == Ordering::Equal {
-                    return Ok(Some(record.to_vec()));
-                }
-            }
-            if node_num == btree_header.last_leaf_node {
-                break;
-            }
-            node_num = node.descriptor().f_link;
-            if node_num == 0 || node_num >= btree_header.total_nodes {
-                break;
-            }
-        }
-        Ok(None)
+        Ok(self.locate_catalog(key)?.map(|found| found.record))
     }
 
     /// The bytes of the catalog record under exactly this key, if it is there.
@@ -3413,44 +3361,56 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         &self,
         key: &crate::catalog::key::CatalogKey,
     ) -> Result<Option<Vec<u8>>> {
-        use crate::btree::io::BTreeFile;
-        use crate::btree::node::NodeKind;
         use crate::catalog::lookup::split_record;
 
-        let bt = BTreeFile::open(
+        // The descent matches names as the volume orders them, which may fold
+        // case; this asks for the name as spelled.
+        Ok(self
+            .locate_catalog(key)?
+            .map(|found| found.record)
+            .filter(|record| split_record(record).is_some_and(|(k, _)| k.name == key.name)))
+    }
+
+    /// Descend the catalog to `key`.
+    fn locate_catalog(
+        &self,
+        key: &crate::catalog::key::CatalogKey,
+    ) -> Result<Option<crate::catalog::lookup::Located>> {
+        crate::catalog::lookup::Catalog::open(
             &*self.device,
             &self.header.catalog_file,
             self.header.block_size,
             self.header.is_hfsx(),
-        )?;
-        let btree_header = *bt.header();
-        let mut node_num = btree_header.first_leaf_node;
-        let mut budget = btree_header.total_nodes;
-        while budget > 0 && node_num != 0 {
-            budget -= 1;
-            let bytes = bt.read_node_bytes(node_num)?;
-            let node = bt.parse_node(&bytes)?;
-            if node.kind() != NodeKind::Leaf {
-                break;
-            }
-            for index in 0..node.num_records() {
-                let record = node.record(index)?;
-                let Some((existing, _)) = split_record(record) else {
-                    continue;
-                };
-                if existing.parent_id == key.parent_id && existing.name == key.name {
-                    return Ok(Some(record.to_vec()));
-                }
-            }
-            if node_num == btree_header.last_leaf_node {
-                break;
-            }
-            node_num = node.descriptor().f_link;
-            if node_num == 0 || node_num >= btree_header.total_nodes {
-                break;
-            }
-        }
-        Ok(None)
+        )?
+        .locate(key)
+    }
+
+    /// The file or folder record of `cnid`, and where its body is.
+    ///
+    /// That record is keyed by the parent and name, which the thread record,
+    /// keyed by `cnid` itself, supplies: two descents.
+    fn find_by_cnid(&self, cnid: u32) -> Result<Option<CatalogHit>> {
+        use crate::catalog::key::CatalogKey;
+        use crate::catalog::record::{FILE_RECORD_SIZE, FOLDER_RECORD_SIZE};
+
+        let (parent, name) = match self.inode_location(cnid) {
+            Ok(at) => at,
+            Err(Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(found) = self.locate_catalog(&CatalogKey::for_child(Cnid(parent), &name))? else {
+            return Ok(None);
+        };
+        let Some(bytes) = Self::record_body_slice(&found.record) else {
+            return Ok(None);
+        };
+        let names_cnid = matches!(bytes.len(), FILE_RECORD_SIZE | FOLDER_RECORD_SIZE)
+            && bytes[8..12] == cnid.to_be_bytes();
+        Ok(names_cnid.then(|| CatalogHit {
+            node_num: found.node,
+            offset: found.offset + found.record.len() - bytes.len(),
+            bytes: bytes.to_vec(),
+        }))
     }
 
     /// Extract the record body (everything after the key) from a full
@@ -3777,56 +3737,9 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// Locate any catalog record whose body names `cnid` in its `fileID`/`folderID`.
     ///
     /// File and folder records both carry the object's CNID in their body at the
-    /// same offset -- 8..12 -- so one walk finds either, and the record's length
-    /// says which. Thread records do not: they carry the *parent's* CNID in their
-    /// body and the object's in their key, so they are matched by key instead and
-    /// handled separately.
+    /// same offset -- 8..12 -- and the record's length says which it is.
     fn find_catalog_record_any(&self, cnid: u32) -> Result<Option<Vec<u8>>> {
-        use crate::btree::io::BTreeFile;
-        use crate::btree::node::NodeKind;
-        use crate::catalog::lookup::split_record;
-
-        let bt = BTreeFile::open(
-            &*self.device,
-            &self.header.catalog_file,
-            self.header.block_size,
-            self.header.is_hfsx(),
-        )?;
-        let btree_header = *bt.header();
-        let mut node_num = btree_header.first_leaf_node;
-        let mut budget = btree_header.total_nodes;
-
-        while budget > 0 && node_num != 0 {
-            budget -= 1;
-            let bytes = bt.read_node_bytes(node_num)?;
-            let node = bt.parse_node(&bytes)?;
-            if node.kind() != NodeKind::Leaf {
-                break;
-            }
-            for index in 0..node.num_records() {
-                let Some((_key, body)) = split_record(node.record(index)?) else {
-                    continue;
-                };
-                if body.len() < 12 {
-                    continue;
-                }
-                let id = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
-                if id == cnid
-                    && (body.len() == crate::catalog::record::FILE_RECORD_SIZE
-                        || body.len() == crate::catalog::record::FOLDER_RECORD_SIZE)
-                {
-                    return Ok(Some(body.to_vec()));
-                }
-            }
-            if node_num == btree_header.last_leaf_node {
-                break;
-            }
-            node_num = node.descriptor().f_link;
-            if node_num == 0 || node_num >= btree_header.total_nodes {
-                break;
-            }
-        }
-        Ok(None)
+        Ok(self.find_by_cnid(cnid)?.map(|hit| hit.bytes))
     }
 
     /// Grow the catalog so it holds at least `want_nodes` nodes.
@@ -4215,52 +4128,22 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// the node, the record's length)`. The address is from the extent mapper.
     fn find_catalog_body(&self, cnid: u32) -> Result<Option<(u32, u64, usize, usize)>> {
         use crate::btree::io::BTreeFile;
-        use crate::btree::node::NodeKind;
-        use crate::catalog::lookup::split_record;
 
+        let Some(hit) = self.find_by_cnid(cnid)? else {
+            return Ok(None);
+        };
         let bt = BTreeFile::open(
             &*self.device,
             &self.header.catalog_file,
             self.header.block_size,
             self.header.is_hfsx(),
         )?;
-        let btree_header = *bt.header();
-        let mut node_num = btree_header.first_leaf_node;
-        let mut budget = btree_header.total_nodes;
-
-        while budget > 0 && node_num != 0 {
-            budget -= 1;
-            let bytes = bt.read_node_bytes(node_num)?;
-            let node = bt.parse_node(&bytes)?;
-            if node.kind() != NodeKind::Leaf {
-                break;
-            }
-            for index in 0..node.num_records() {
-                let Some((key, body)) = split_record(node.record(index)?) else {
-                    continue;
-                };
-                if body.len() < 12 {
-                    continue;
-                }
-                let id = u32::from_be_bytes([body[8], body[9], body[10], body[11]]);
-                if id == cnid {
-                    return Ok(Some((
-                        node_num,
-                        bt.node_offset(node_num)?,
-                        node.record_offset(index)? + 2 + key.key_length,
-                        body.len(),
-                    )));
-                }
-            }
-            if node_num == btree_header.last_leaf_node {
-                break;
-            }
-            node_num = node.descriptor().f_link;
-            if node_num == 0 || node_num >= btree_header.total_nodes {
-                break;
-            }
-        }
-        Ok(None)
+        Ok(Some((
+            hit.node_num,
+            bt.node_offset(hit.node_num)?,
+            hit.offset,
+            hit.bytes.len(),
+        )))
     }
 
     /// Read one catalog node's bytes.
@@ -5297,19 +5180,11 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// fields from raw bytes would depend on every reserved byte round-tripping.
     fn read_file_record(&self, cnid: u32) -> Result<crate::catalog::record::FileRecord> {
         use crate::catalog::record::FileRecord;
-        match self.find_catalog_record(cnid)? {
-            CatalogHit::Record { bytes, .. } => Ok(FileRecord::parse(&bytes)?),
-            CatalogHit::Thread => Err(Error::NotFound {
-                what: "file record",
-            }),
-        }
+        let hit = self.find_catalog_record(cnid)?;
+        FileRecord::parse(&hit.bytes)
     }
 
     /// Replace one file record in place, leaving its key alone.
-    ///
-    /// The record is located by walking the leaf chain rather than by offset, so
-    /// this works regardless of the tree's shape -- and so it does not depend on
-    /// the tree having one leaf, which is not a property HFS+ guarantees.
     ///
     /// The replacement is written only when it is the same length as what it
     /// replaces. A length change moves every later record in the node and needs
@@ -5326,33 +5201,18 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         record: &crate::catalog::record::FileRecord,
     ) -> Result<()> {
         let body = record.to_bytes();
-        let hit = match self.find_catalog_record(cnid)? {
-            CatalogHit::Record {
-                node_num,
-                offset,
-                len,
-                ..
-            } => {
-                if len != body.len() {
-                    return Err(Error::invalid(
-                        "write",
-                        format!(
-                            "the replacement record is {} bytes and the one it replaces \
-                             is {}; a length change moves every later record in the node",
-                            body.len(),
-                            len
-                        ),
-                    ));
-                }
-                (node_num, offset, len)
-            }
-            CatalogHit::Thread => {
-                return Err(Error::NotFound {
-                    what: "file record",
-                })
-            }
-        };
-        let (node_num, offset, len) = hit;
+        let hit = self.find_catalog_record(cnid)?;
+        let (node_num, offset, len) = (hit.node_num, hit.offset, hit.bytes.len());
+        if len != body.len() {
+            return Err(Error::invalid(
+                "write",
+                format!(
+                    "the replacement record is {} bytes and the one it replaces \
+                     is {len}; a length change moves every later record in the node",
+                    body.len()
+                ),
+            ));
+        }
 
         // Patch inside the scope that still holds the shared reborrow, and write
         // after it ends: keeping a `BTreeFile` alive across `write_at` would need
@@ -5384,75 +5244,18 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         self.journal_write(at, &patched)
     }
 
-    /// Locate a catalog record by CNID, walking the leaf chain.
-    ///
-    /// Returns which record matched, because a thread record has the file's CNID
-    /// as its key parent and a file record has the *parent folder's* CNID -- so
-    /// "a record whose key names this CNID" finds both, and only the caller knows
-    /// which one it wanted.
+    /// The file record of `cnid`; a folder does not count.
     fn find_catalog_record(&self, cnid: u32) -> Result<CatalogHit> {
-        use crate::btree::io::BTreeFile;
-        use crate::btree::node::NodeKind;
+        use crate::catalog::record::FILE_RECORD_SIZE;
 
-        let bt = BTreeFile::open(
-            &*self.device,
-            &self.header.catalog_file,
-            self.header.block_size,
-            self.header.is_hfsx(),
-        )?;
-        let btree_header = *bt.header();
-        let mut node_num = btree_header.first_leaf_node;
-        // Bounded by the node count, so a corrupted `fLink` cycle terminates
-        // instead of spinning. `next <= 0` can never happen for a u32, so the
-        // bound is the only exit a cycle has.
-        let mut budget = btree_header.total_nodes;
-
-        while budget > 0 && node_num != 0 {
-            budget -= 1;
-            let bytes = bt.read_node_bytes(node_num)?;
-            let node = bt.parse_node(&bytes)?;
-            if node.kind() != NodeKind::Leaf {
-                break;
-            }
-            for index in 0..node.num_records() {
-                let (key, body) = match crate::catalog::lookup::split_record(node.record(index)?) {
-                    Some(parts) => parts,
-                    None => continue,
-                };
-                // A *file* record does not key on the file: its key parentID is the
-                // containing folder, and the file's own CNID is `fileID` inside the
-                // body. So matching a file by CNID means reading the body, and the
-                // record type has to be checked first -- a folder record is 88
-                // bytes and lives at the same key.
-                if body.len() == crate::catalog::record::FILE_RECORD_SIZE
-                    && i16::from_be_bytes([body[0], body[1]]) == CATALOG_FILE_RECORD
-                    && u32::from_be_bytes([body[8], body[9], body[10], body[11]]) == cnid
-                {
-                    return Ok(CatalogHit::Record {
-                        node_num,
-                        offset: node.record_offset(index)? + 2 + key.key_length,
-                        len: body.len(),
-                        bytes: body.to_vec(),
-                    });
-                }
-                // A *thread* record does key on the object, which is what makes it
-                // the reverse-lookup index. Matching one here means the caller asked
-                // for a file and found only its thread.
-                if key.key_length == 0 && key.parent_id.0 == cnid {
-                    return Ok(CatalogHit::Thread);
-                }
-            }
-            if node_num == btree_header.last_leaf_node {
-                break;
-            }
-            node_num = node.descriptor().f_link;
-            if node_num == 0 || node_num >= btree_header.total_nodes {
-                break;
-            }
-        }
-        Err(Error::NotFound {
-            what: "file record",
-        })
+        self.find_by_cnid(cnid)?
+            .filter(|hit| {
+                hit.bytes.len() == FILE_RECORD_SIZE
+                    && i16::from_be_bytes([hit.bytes[0], hit.bytes[1]]) == CATALOG_FILE_RECORD
+            })
+            .ok_or(Error::NotFound {
+                what: "file record",
+            })
     }
 }
 
@@ -5594,19 +5397,14 @@ pub const DIR_INODE_NAME_PREFIX: &str = "dir_";
 /// `kHFSPlusCatalogFile`, the catalog record type for a file.
 const CATALOG_FILE_RECORD: i16 = 2;
 
-/// What a search of the catalog found for a CNID.
-enum CatalogHit {
-    /// A file or folder record, with its node, its offset *within the node* and
-    /// its length.
-    Record {
-        node_num: u32,
-        offset: usize,
-        len: usize,
-        bytes: Vec<u8>,
-    },
-    /// A thread record. Its key parentID is the object's own CNID, so a search
-    /// by CNID finds it, and it carries no fields worth writing back.
-    Thread,
+/// A file or folder record found by CNID.
+struct CatalogHit {
+    /// The leaf node holding it.
+    node_num: u32,
+    /// Where its body starts within that node.
+    offset: usize,
+    /// The body.
+    bytes: Vec<u8>,
 }
 
 /// The CNID a fork's overflow extents are keyed on.

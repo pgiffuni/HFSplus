@@ -169,3 +169,34 @@ fn positioned_writes_are_not_limited_by_the_journal() {
     check(&path);
     let _ = std::fs::remove_file(&path);
 }
+
+/// A file moved into a folder made after it: its thread record, keyed by its
+/// own CNID, then sorts ahead of its file record, keyed by the folder's.
+#[test]
+fn a_file_moved_into_a_newer_folder_can_still_be_written() {
+    let path = std::env::temp_dir().join(format!("by-cnid-{}.img", std::process::id()));
+    std::fs::File::create(&path)
+        .and_then(|f| f.set_len(16 << 20))
+        .expect("image");
+    let status = Command::new(env!("CARGO_BIN_EXE_hnewfs"))
+        .args(["-J", "-v", "ByCnid"])
+        .arg(&path)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("run hnewfs");
+    assert!(status.success());
+
+    let file = edit(&path, |w| {
+        let file = w.create_file(ROOT, &units("moved")).expect("create");
+        let newer = w.create_folder(ROOT, &units("newer")).expect("mkdir");
+        assert!(newer > file);
+        w.rename(ROOT, &units("moved"), newer, &units("moved"))
+            .expect("rename");
+        file
+    });
+    edit(&path, |w| {
+        w.write_at(file, 0, b"still here").expect("write")
+    });
+    check(&path);
+    let _ = std::fs::remove_file(&path);
+}

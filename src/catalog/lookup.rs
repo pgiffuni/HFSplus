@@ -39,6 +39,16 @@ use crate::btree::node::NodeKind;
 use crate::error::{Error, Result};
 use crate::unicode::{Comparator, Ordering};
 
+/// A leaf record found by [`Catalog::locate`].
+pub(crate) struct Located {
+    /// The leaf node holding it.
+    pub node: u32,
+    /// Where the record starts within that node.
+    pub offset: usize,
+    /// The whole record, key and body.
+    pub record: Vec<u8>,
+}
+
 /// One entry from a directory scan: a name plus the object's CNID and kind.
 ///
 /// The name is kept as code units because that is what the catalog stores, and
@@ -335,23 +345,41 @@ impl<'a, D: BlockDevice + ?Sized> Catalog<'a, D> {
 
     /// Find the record whose key is exactly `key`.
     fn search(&self, key: &CatalogKey) -> Result<Option<(Vec<u16>, CatalogRecord)>> {
-        let max_key = usize::from(self.tree.header().max_key_length);
-        let root = self.tree.header().root_node;
+        let Some(found) = self.locate(key)? else {
+            return Ok(None);
+        };
+        let Some((stored, body)) = split_record(&found.record) else {
+            return Ok(None);
+        };
+        Ok(parse_record(body).ok().map(|r| (stored.name, r)))
+    }
 
-        // A tree whose root is itself a leaf is the common case for small
-        // volumes, and the corpus is entirely made of them, so the loop below
-        // handles both shapes without a special case: it reads the root, sees a
-        // leaf, and is done.
-        //
+    /// Descend to the leaf record whose key compares equal to `key`, and say
+    /// where it is. Names compare the way this catalog orders them.
+    pub(crate) fn locate(&self, key: &CatalogKey) -> Result<Option<Located>> {
+        if self.tree.header().leaf_records == 0 {
+            return Ok(None);
+        }
+        let max_key = usize::from(self.tree.header().max_key_length);
+
         // Each iteration owns its buffer and drops it before the next read, so
         // no node borrow outlives the iteration that created it.
-        let mut node_num = root;
+        let mut node_num = self.tree.header().root_node;
         for _ in 0..=crate::btree::node::NODE_MAX_DEPTH {
             let bytes = self.tree.read_node_bytes(node_num)?;
             let node = self.tree.parse_node(&bytes)?;
 
             match node.kind() {
-                NodeKind::Leaf => return Ok(self.find_in_leaf(&node, key, max_key)),
+                NodeKind::Leaf => {
+                    let Some(index) = self.find_in_leaf(&node, key) else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Located {
+                        node: node_num,
+                        offset: node.record_offset(index)?,
+                        record: node.record(index)?.to_vec(),
+                    }));
+                }
                 NodeKind::Index => node_num = self.descend_index(&node, key, max_key)?,
                 other => {
                     return Err(Error::invalid(
@@ -368,15 +396,9 @@ impl<'a, D: BlockDevice + ?Sized> Catalog<'a, D> {
     }
 
     /// Binary search one leaf for `key`.
-    fn find_in_leaf(
-        &self,
-        node: &crate::btree::node::Node<'_>,
-        key: &CatalogKey,
-        max_key: usize,
-    ) -> Option<(Vec<u16>, CatalogRecord)> {
+    fn find_in_leaf(&self, node: &crate::btree::node::Node<'_>, key: &CatalogKey) -> Option<u16> {
         let mut lo = 0u16;
         let mut hi = node.num_records();
-        let mut found: Option<u16> = None;
 
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -384,18 +406,10 @@ impl<'a, D: BlockDevice + ?Sized> Catalog<'a, D> {
             match self.compare_keys(&k, key) {
                 Ordering::Less => lo = mid + 1,
                 Ordering::Greater => hi = mid,
-                Ordering::Equal => {
-                    found = Some(mid);
-                    break;
-                }
+                Ordering::Equal => return Some(mid),
             }
         }
-        let _ = max_key;
-
-        let idx = found?;
-        let record = node.record(idx).ok()?;
-        let (stored, body) = split_record(record)?;
-        parse_record(body).ok().map(|r| (stored.name, r))
+        None
     }
 
     /// Choose the child node to descend into from an index node.
