@@ -13,12 +13,13 @@
 //! invalidation after writes. Write operations open a fresh `WritableVolume`
 //! from a newly-opened `FileDevice`, then invalidate the cached read volume.
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::mem::ManuallyDrop;
 use std::os::unix::ffi::OsStrExt;
 use std::ptr::NonNull;
-use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fuser::Errno;
@@ -128,6 +129,19 @@ fn make_holder(image_path: &str) -> hfsplus::Result<(VolumeHolder, bool)> {
 /// `RwLock`. Write operations open a fresh `WritableVolume`, perform the
 /// mutation, and then invalidate the cache so subsequent reads observe the new
 /// on-disk state.
+/// Lock mode held by a specific owner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+/// Per-inode lock state, tracking all owners' lock modes.
+struct InodeLockState {
+    /// Map from owner token to the owner's lock mode.
+    owners: HashMap<u64, LockMode>,
+}
+
 pub struct HfsPlusFilesystem {
     image_path: String,
     /// Cached read volume. Set to `None` after a write so the next read
@@ -136,6 +150,9 @@ pub struct HfsPlusFilesystem {
     expanded_times: bool,
     handles: HandleTable,
     open_files: OpenCounts,
+    /// Per-inode lock state, keyed by CNID. Each entry tracks all owners
+    /// and their lock modes for that inode.
+    inode_locks: Mutex<HashMap<Cnid, InodeLockState>>,
 }
 
 impl HfsPlusFilesystem {
@@ -148,6 +165,7 @@ impl HfsPlusFilesystem {
             expanded_times: expanded,
             handles: HandleTable::default(),
             open_files: OpenCounts::default(),
+            inode_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -170,6 +188,7 @@ impl HfsPlusFilesystem {
             expanded_times: expanded,
             handles: HandleTable::default(),
             open_files: OpenCounts::default(),
+            inode_locks: Mutex::new(HashMap::new()),
         })
     }
 
@@ -618,11 +637,18 @@ impl Filesystem for HfsPlusFilesystem {
         reply: ReplyEmpty,
     ) {
         self.handles.remove(fh.0);
-        let cnid = inode_to_cnid(ino).0;
-        if self.open_files.closed(cnid) {
-            if let Err(e) = self.with_writable(|wvol| wvol.remove_orphan(cnid)) {
+        let cnid_raw = inode_to_cnid(ino).0;
+
+        // Remove this owner's lock from the inode's lock state.
+        let mut inode_guard = self.inode_locks.lock().unwrap();
+        if let Some(inode_state) = inode_guard.get_mut(&Cnid(cnid_raw)) {
+            inode_state.owners.remove(&fh.0);
+        }
+
+        if self.open_files.closed(cnid_raw) {
+            if let Err(e) = self.with_writable(|wvol| wvol.remove_orphan(cnid_raw)) {
                 // The next writable mount removes it.
-                eprintln!("hfsplus-fuse: deleting closed file {cnid}: {e}");
+                eprintln!("hfsplus-fuse: deleting closed file {cnid_raw}: {e}");
             }
         }
         reply.ok();
@@ -1524,5 +1550,178 @@ impl Filesystem for HfsPlusFilesystem {
         }
 
         reply.copied(data.len() as u64);
+    }
+
+    fn flock(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        _lock_owner: fuser::LockOwner,
+        lock_type: fuser::LockType,
+        _pid: u32,
+        _sleep: bool,
+        reply: ReplyEmpty,
+    ) {
+        use fuser::LockType::*;
+        let handle_token = fh.0;
+        let cnid = inode_to_cnid(ino);
+
+        // Look up (or create) the inode's lock state.
+        let mut inode_guard = self.inode_locks.lock().unwrap();
+        let inode_state = inode_guard.entry(cnid).or_insert_with(|| InodeLockState {
+            owners: HashMap::new(),
+        });
+
+        let result = match lock_type {
+            Read => {
+                // Acquire shared lock (LOCK_SH) or convert from exclusive (LOCK_EX → LOCK_SH).
+                // Owner-aware: conversion succeeds only if the requesting owner currently holds
+                // the expected lock mode and no other owner holds a conflicting lock.
+                let requesting_has_shared =
+                    inode_state.owners.get(&handle_token) == Some(&LockMode::Shared);
+                let requesting_has_exclusive =
+                    inode_state.owners.get(&handle_token) == Some(&LockMode::Exclusive);
+                let any_other_owner = inode_state.owners.keys().any(|&k| k != handle_token);
+
+                // LOCK_SH → LOCK_EX: requesting owner must currently have Shared
+                if lock_type == Write && requesting_has_shared {
+                    if any_other_owner {
+                        drop(inode_guard);
+                        return reply.error(Errno::EWOULDBLOCK);
+                    }
+                    // Upgrade: remove Shared, insert Exclusive
+                    inode_state.owners.retain(|&k, _| k != handle_token);
+                    inode_state.owners.insert(handle_token, LockMode::Exclusive);
+                    Ok(())
+                // LOCK_EX → LOCK_SH: requesting owner must currently have Exclusive
+                } else if lock_type == Read && requesting_has_exclusive {
+                    if any_other_owner {
+                        drop(inode_guard);
+                        return reply.error(Errno::EWOULDBLOCK);
+                    }
+                    // Downgrade: remove Exclusive, insert Shared
+                    inode_state.owners.retain(|&k, _| k != handle_token);
+                    inode_state.owners.insert(handle_token, LockMode::Shared);
+                    Ok(())
+                // Plain shared acquisition (no prior lock by this owner)
+                } else if lock_type == Read && !requesting_has_shared && !requesting_has_exclusive {
+                    if any_other_owner
+                        || inode_state
+                            .owners
+                            .values()
+                            .any(|&m| m == LockMode::Exclusive)
+                    {
+                        drop(inode_guard);
+                        return reply.error(Errno::EWOULDBLOCK);
+                    }
+                    // New shared lock
+                    inode_state.owners.insert(handle_token, LockMode::Shared);
+                    Ok(())
+                // Plain exclusive acquisition (no prior lock by this owner)
+                } else if lock_type == Write && !requesting_has_shared && !requesting_has_exclusive
+                {
+                    if any_other_owner
+                        || inode_state
+                            .owners
+                            .values()
+                            .any(|&m| m == LockMode::Exclusive)
+                    {
+                        drop(inode_guard);
+                        return reply.error(Errno::EWOULDBLOCK);
+                    }
+                    // New exclusive lock
+                    inode_state.owners.retain(|&k, _| k != handle_token);
+                    inode_state.owners.insert(handle_token, LockMode::Exclusive);
+                    Ok(())
+                // Conversion from Shared to Exclusive when owner doesn't have Shared
+                // or from Exclusive to Shared when owner doesn't have Exclusive
+                } else {
+                    drop(inode_guard);
+                    return reply.error(Errno::EWOULDBLOCK);
+                }
+            }
+            Write => {
+                // Acquire exclusive lock (LOCK_EX).
+                // Conversion from Shared (LOCK_SH → LOCK_EX) or Exclusive (LOCK_EX → LOCK_SH)
+                // is owner-aware: succeeds only if the requesting owner currently holds the
+                // expected lock mode and no other owner holds a conflicting lock.
+                let requesting_has_shared =
+                    inode_state.owners.get(&handle_token) == Some(&LockMode::Shared);
+                let requesting_has_exclusive =
+                    inode_state.owners.get(&handle_token) == Some(&LockMode::Exclusive);
+                let any_other_owner = inode_state.owners.keys().any(|&k| k != handle_token);
+
+                // LOCK_SH → LOCK_EX: requesting owner must currently have Shared
+                if lock_type == Write && requesting_has_shared {
+                    if any_other_owner {
+                        drop(inode_guard);
+                        return reply.error(Errno::EWOULDBLOCK);
+                    }
+                    // Upgrade: remove Shared, insert Exclusive
+                    inode_state.owners.retain(|&k, _| k != handle_token);
+                    inode_state.owners.insert(handle_token, LockMode::Exclusive);
+                    Ok(())
+                // LOCK_EX → LOCK_SH: requesting owner must currently have Exclusive
+                } else if lock_type == Read && requesting_has_exclusive {
+                    if any_other_owner {
+                        drop(inode_guard);
+                        return reply.error(Errno::EWOULDBLOCK);
+                    }
+                    // Downgrade: remove Exclusive, insert Shared
+                    inode_state.owners.retain(|&k, _| k != handle_token);
+                    inode_state.owners.insert(handle_token, LockMode::Shared);
+                    Ok(())
+                // Plain exclusive acquisition (no prior lock by this owner)
+                } else if lock_type == Write && !requesting_has_shared && !requesting_has_exclusive
+                {
+                    if any_other_owner
+                        || inode_state
+                            .owners
+                            .values()
+                            .any(|&m| m == LockMode::Exclusive)
+                    {
+                        drop(inode_guard);
+                        return reply.error(Errno::EWOULDBLOCK);
+                    }
+                    // New exclusive lock
+                    inode_state.owners.retain(|&k, _| k != handle_token);
+                    inode_state.owners.insert(handle_token, LockMode::Exclusive);
+                    Ok(())
+                // Plain shared acquisition (no prior lock by this owner)
+                } else if lock_type == Read && !requesting_has_shared && !requesting_has_exclusive {
+                    if any_other_owner
+                        || inode_state
+                            .owners
+                            .values()
+                            .any(|&m| m == LockMode::Exclusive)
+                    {
+                        drop(inode_guard);
+                        return reply.error(Errno::EWOULDBLOCK);
+                    }
+                    // New shared lock
+                    inode_state.owners.insert(handle_token, LockMode::Shared);
+                    Ok(())
+                // Conversion from Shared to Exclusive when owner doesn't have Shared
+                // or from Exclusive to Shared when owner doesn't have Exclusive
+                } else {
+                    drop(inode_guard);
+                    return reply.error(Errno::EWOULDBLOCK);
+                }
+            }
+            Unlock => {
+                // Release this owner's lock: remove only this owner's entry.
+                inode_state.owners.remove(&handle_token);
+                // If no owners remain, the entry becomes empty but is harmless.
+                Ok(())
+            }
+        };
+
+        drop(inode_guard);
+
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 }
