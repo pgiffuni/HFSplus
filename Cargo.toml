@@ -1,5 +1,6 @@
 [workspace]
 members = ["hfsplus-fuse"]
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,47 @@
+[package]
+name = "hfsplus-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "BSD-2-Clause AND APSL-1.2"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hfsplus = { path = ".." }
+
+# Keep this out of the root workspace: it needs a nightly compiler.
+[workspace]
+
+[[bin]]
+name = "mount"
+path = "fuzz_targets/mount.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "corrupt"
+path = "fuzz_targets/corrupt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ops"
+path = "fuzz_targets/ops.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decompress"
+path = "fuzz_targets/decompress.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = true

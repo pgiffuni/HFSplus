@@ -1,0 +1,10 @@
+homepage: "https://github.com/pgiffuni/HFSplus"
+main_repo: "https://github.com/pgiffuni/HFSplus"
+language: rust
+# OSS-Fuzz sends reports here. It must be an address tied to a Google account
+# of an established committer.
+primary_contact: "FILL-IN@example.com"
+sanitizers:
+  - address
+fuzzing_engines:
+  - libfuzzer
