@@ -464,34 +464,11 @@ impl FolderRecord {
 
     /// Whether this folder has a hard link chain.
     ///
-    /// `kHFSHasLinkChainMask` (`K_HFS_HAS_LINK_CHAIN_MASK`) in the record
-    /// flags. On `FileRecord` this is set on link records and clear on the
-    /// indirect node (the inode relocated to the private folder), so
-    /// `is_hard_link()` is false on a file's inode. `FolderRecord` differs:
-    /// the flag is also set on the indirect node (the original directory that
-    /// owns the chain), because `directory hard link removal walks the chain
-    /// by finding the inode via its CNID, so the flag distinguishes an
-    /// indirect node from a regular directory.
+    /// `kHFSHasLinkChainMask`: on a folder record this marks a directory that
+    /// has hard links, and so lives in the private folder. The links themselves
+    /// are file records; see [`FileRecord::is_dir_link`].
     pub fn is_hard_link(&self) -> bool {
         self.flags & K_HFS_HAS_LINK_CHAIN_MASK != 0
-    }
-
-    /// The link reference of a directory hard link.
-    ///
-    /// On a link record, `bsd_info.special` holds the CNID of the original
-    /// directory (the indirect node), the same union member as on file links.
-    /// On a non-link folder, returns `None`.
-    ///
-    /// On the indirect node itself, `bsd_info.special` is the link *count*,
-    /// not a reference, so this returns `None` — distinguished by
-    /// `folder_count` being non-zero (the firstLinkID). Link records have
-    /// `folder_count == 0`.
-    pub fn link_reference(&self) -> Option<Cnid> {
-        if self.is_hard_link() && self.folder_count == 0 {
-            Some(Cnid(self.bsd_info.special))
-        } else {
-            None
-        }
     }
 
     /// The link count on the indirect node (the original directory).
@@ -501,21 +478,6 @@ impl FolderRecord {
     /// is *set* on that record (see [`Self::is_hard_link`]).
     pub fn link_count(&self) -> u32 {
         self.bsd_info.special
-    }
-
-    /// The first link CNID in the chain, stored in `reserved1`
-    /// (`hl_firstLinkID`).
-    ///
-    /// For directory hard links, `reserved1` on the original folder is
-    /// `hl_firstLinkID` (folder counts use `K_HFS_HAS_FOLDER_COUNT_MASK`,
-    /// which only HFSX sets), "valid only if HasLinkChain flag is set" --
-    /// here, on the original directory that owns the chain.
-    pub fn first_link_id(&self) -> Option<Cnid> {
-        if self.is_hard_link() && self.folder_count != 0 {
-            Some(Cnid(self.folder_count))
-        } else {
-            None
-        }
     }
 }
 
@@ -726,6 +688,14 @@ impl FileRecord {
         // node as well. A link record is told apart by its type and creator.
         self.fd_type() == crate::volume::K_HARD_LINK_FILE_TYPE
             && self.fd_creator() == crate::volume::K_HFS_PLUS_CREATOR
+    }
+
+    /// Whether this is a directory hard link: a Finder alias that is part of a
+    /// link chain. A user's own alias file has the type and creator only.
+    pub fn is_dir_link(&self) -> bool {
+        self.has_link_chain()
+            && self.fd_type() == crate::volume::K_ALIAS_FILE_TYPE
+            && self.fd_creator() == crate::volume::K_ALIAS_CREATOR
     }
 
     /// The link count: how many hard links point at this indirect node.

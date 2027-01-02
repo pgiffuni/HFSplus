@@ -322,10 +322,18 @@ impl HfsPlusFilesystem {
     /// Whether `name` in `parent` is a directory with entries.
     fn is_non_empty_dir(&self, parent: Cnid, name: &[u16]) -> hfsplus::Result<bool> {
         let holder = self.get_read_volume()?;
-        Ok(matches!(
-            holder.volume.lookup(parent, name)?,
-            Some(Object::Directory(d)) if d.valence > 0
-        ))
+        let Some(entry) = holder.volume.lookup(parent, name)? else {
+            return Ok(false);
+        };
+        Ok(match entry {
+            Object::Directory(d) => d.valence > 0,
+            // A directory link can go while the directory has other names.
+            Object::File(f) if f.record.is_dir_link() => matches!(
+                holder.volume.resolve_link(Object::File(f))?,
+                Object::Directory(d) if d.valence > 0 && d.bsd_info.special <= 1
+            ),
+            Object::File(_) => false,
+        })
     }
 
     /// All visible children of a directory. The hard-link metadata folders in

@@ -26,6 +26,7 @@
 //! that makes a FUSE mount usable.
 
 mod catalog_tree;
+mod dirlink;
 
 use crate::attributes::key::AttrKey as AttrKeyOf;
 use crate::blockdev::{BlockDevice, BlockDeviceMut};
@@ -353,14 +354,19 @@ impl<'a, D: BlockDevice + ?Sized> Volume<'a, D> {
         let Object::File(link) = &object else {
             return Ok(object);
         };
-        if !link.is_hard_link {
+        let directory = link.record.is_dir_link();
+        if !link.is_hard_link && !directory {
             return Ok(object);
         }
         let inode = self.lookup_cnid(Cnid(link.bsd_info.special))?;
         match inode {
-            Some(Object::File(mut inode)) => {
+            Some(Object::File(mut inode)) if !directory => {
                 inode.name = link.name.clone();
                 Ok(Object::File(inode))
+            }
+            Some(Object::Directory(mut inode)) if directory => {
+                inode.name = link.name.clone();
+                Ok(Object::Directory(inode))
             }
             _ => Err(Error::NotFound {
                 what: "hard link target inode",
@@ -946,7 +952,7 @@ enum Tree {
 /// | `create_folder` | catalog leaf (folder record + thread), parent folder record, volume header (next CNID, folder count) | no | `nextCatalogID`, `folders` | open → commit/abort |
 /// | `remove` | catalog leaf (deletion), parent folder record (valence), allocation bitmap (freed blocks) | freed blocks | `freeBlocks` | open → commit/abort |
 /// | `remove` (hard link) | catalog leaf (link deletion + inode record/thread deletion when count→0), parent folder record (valence), allocation bitmap (inode blocks freed when count→0), volume header (file count for inode) | freed blocks when count→0 | `freeBlocks` + `fileCount` when count→0 | open → commit/abort |
-/// | `remove` (directory hard link) | catalog leaf (link record+thread deletion, inode downgraded in place when count→0), parent folder record (valence), volume header (folder count) | no | `folderCount` | open → commit/abort |
+/// | `remove` (directory hard link) | catalog leaf (link record, thread and neighbours; the inode and its attributes with the last link), parent folder record, allocation bitmap (alias fork), volume header | yes (alias blocks) | `fileCount`, and `folderCount` with the last link | open → commit/abort |
 /// | `rename` | catalog leaf (delete + insert), source and destination parent records (valence) | no | no | open → commit/abort |
 /// | `create_hard_link` (file) | catalog leaf (private-folder inode + link records), private folder record (valence), volume header (file count, next CNID) | no | `fileCount`, `nextCatalogID` | open → commit/abort |
 /// | `create_hard_link` (directory) | catalog leaf (link record + thread, original stays in place), parent folder record (valence), volume header (folder count, next CNID) | no | `folderCount`, `nextCatalogID` | open → commit/abort |
@@ -2074,6 +2080,9 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
             return Err(Error::invalid("unlink", "only a file can be held open"));
         }
         let record = crate::catalog::record::FileRecord::parse(body)?;
+        if record.is_dir_link() {
+            return Err(Error::invalid("unlink", "a directory cannot be held open"));
+        }
 
         if !record.is_hard_link() {
             let private = self.ensure_file_hardlinks_folder()?;
@@ -2092,6 +2101,10 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     }
 
     fn unlink_inner(&mut self, parent: u32, name: &[u16]) -> Result<u32> {
+        // A directory link is a file record, but its forks are not a file's.
+        if let Some(link) = self.dir_link_at(parent, name)? {
+            return self.remove_dir_link(parent, name, link);
+        }
         let key = crate::catalog::key::CatalogKey::for_child(Cnid(parent), name);
         let bytes = self.catalog_record_bytes(&key)?.ok_or(Error::NotFound {
             what: "catalog entry",
@@ -2130,6 +2143,9 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
     /// Remove a name. With `keep_inode`, removing a file's last hard link turns
     /// its inode into a `temp<CNID>` orphan rather than deleting it.
     fn remove_entry(&mut self, parent: u32, name: &[u16], keep_inode: bool) -> Result<u32> {
+        if let Some(link) = self.dir_link_at(parent, name)? {
+            return self.remove_dir_link(parent, name, link);
+        }
         let parent_cnid = Cnid(parent);
         let object = {
             use crate::catalog::lookup::Catalog;
@@ -2153,33 +2169,15 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
                 f.is_hard_link().then_some(f.bsd_info.group_id),
             ),
             crate::catalog::record::CatalogRecord::Folder(fo) => {
-                // A directory hard-link has the chain flag set on *both* the
-                // indirect node and its link records. The inode is distinguished
-                // by `folder_count` (firstLinkID) being non-zero; link records
-                // leave it zero. Only link records carry prev/next pointers and
-                // a link reference; the inode carries its own link count in
-                // `special` and must not be mistaken for a link.
-                let is_link = fo.is_hard_link() && fo.folder_count == 0;
-                // An indirect node with active links cannot be removed by name
-                // — its `special` is a live link count, and the inode owns data
-                // no link record does. Refuse rather than silently dropping
-                // the chain.
-                let is_active_indnode = !is_link && fo.is_hard_link() && fo.bsd_info.special > 0;
-                (
-                    fo.folder_id.0,
-                    true,
-                    // Hard-link records carry valence 0; do not refuse removing
-                    // the link name even though the directory it resolves to may
-                    // have its own children under its original name.
-                    // The inode (is_link==false) is subject to the normal
-                    // non-empty-directory check, so it cannot be rmdir'd while
-                    // it still has children. An indirect node with active links
-                    // is also refused.
-                    !is_link && (fo.valence > 0 || is_active_indnode),
-                    fo.link_reference().map(|c| c.0),
-                    is_link.then_some(fo.bsd_info.owner_id),
-                    is_link.then_some(fo.bsd_info.group_id),
-                )
+                // A linked directory lives in the private folder, and goes only
+                // with its last link.
+                if fo.is_hard_link() {
+                    return Err(Error::invalid(
+                        "remove",
+                        "a linked directory is removed through its links",
+                    ));
+                }
+                (fo.folder_id.0, true, fo.valence > 0, None, None, None)
             }
             // A thread record cannot be named, so a lookup by name cannot return
             // one; this arm exists only so the match is total.
@@ -2249,9 +2247,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         // TN1150: "decrement the value when removing a link ... should not allow the
         // linkCount to underflow; if it is already zero, do not change it."
         //
-        // For file hard links the inode lives in the private hardlinks folder; for
-        // directory hard links the inode is the original directory itself, in place.
-        let is_dir_link = is_folder && link_ref.is_some();
+        // The inode lives in the private hardlinks folder.
         // Old bytes of the inode record and thread, for in-transaction rollback.
         let mut inode_old_bytes: Option<(Vec<u8>, Vec<u8>)> = None;
         // Old bytes of any link records whose chain pointers were rewritten,
@@ -2269,134 +2265,12 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         let mut inode_deleted = false;
 
         if let Some(inode_cnid) = link_ref {
-            let new_count = if is_dir_link {
-                let inode = self.read_folder_record(inode_cnid)?;
-                if inode.link_count() == 0 {
-                    0
-                } else {
-                    inode.link_count() - 1
-                }
-            } else {
-                let inode = self.read_file_record(inode_cnid)?;
-                if inode.link_count() == 0 {
-                    0
-                } else {
-                    inode.link_count() - 1
-                }
-            };
+            let new_count = self
+                .read_file_record(inode_cnid)?
+                .link_count()
+                .saturating_sub(1);
 
-            if is_dir_link {
-                let inode = self.read_folder_record(inode_cnid)?;
-                let mut inode_mut = inode;
-                inode_mut.bsd_info.special = new_count;
-
-                // Save old bytes for rollback: the inode's record and thread.
-                let (inode_parent, inode_name) = self.inode_location(inode_cnid)?;
-                let inode_key = {
-                    use crate::catalog::key::CatalogKey;
-                    CatalogKey::for_child(Cnid(inode_parent), &inode_name)
-                };
-                let inode_thread_key =
-                    crate::catalog::key::CatalogKey::for_child(Cnid(inode_cnid), &[]);
-                let inode_old_bytes_val = (
-                    self.catalog_record_bytes(&inode_key)?
-                        .ok_or(Error::NotFound {
-                            what: "hard-link inode record",
-                        })?,
-                    self.catalog_record_bytes(&inode_thread_key)?
-                        .ok_or(Error::NotFound {
-                            what: "hard-link inode thread record",
-                        })?,
-                );
-
-                if new_count == 0 {
-                    inode_mut.flags &= !crate::catalog::record::K_HFS_HAS_LINK_CHAIN_MASK;
-                    inode_mut.bsd_info.special = 0;
-                    inode_mut.folder_count = 0;
-                    let now = crate::timestamp::now_hfs(self.header.has_expanded_times()).map_err(
-                        |e| Error::Io {
-                            message: e.to_string(),
-                        },
-                    )?;
-                    inode_mut.content_mod_date = now;
-                    inode_mut.attribute_mod_date = now;
-                    self.replace_catalog_body(inode_cnid, &inode_mut.to_bytes())?;
-                    inode_old_bytes = Some(inode_old_bytes_val);
-                } else {
-                    // Splice the removed link out of the chain. The removed
-                    // link may be head, tail, or a middle link.
-                    let prev_cnid = link_prev.unwrap_or(0);
-                    let next_cnid = link_next.unwrap_or(0);
-
-                    if prev_cnid != 0 {
-                        let prev_key =
-                            crate::catalog::key::CatalogKey::for_child(Cnid(prev_cnid), &[]);
-                        let prev_old =
-                            self.catalog_record_bytes(&prev_key)?
-                                .ok_or(Error::NotFound {
-                                    what: "previous hard link record",
-                                })?;
-                        let mut prev_record = self.read_folder_record(prev_cnid)?;
-                        prev_record.bsd_info.group_id = next_cnid;
-                        if let Err(e) =
-                            self.replace_catalog_body(prev_cnid, &prev_record.to_bytes())
-                        {
-                            // Inode not yet modified; restore prev only.
-                            if let Some(body) = Self::record_body_slice(&prev_old) {
-                                let _ = self.replace_catalog_body(prev_cnid, body);
-                            }
-                            return Err(e);
-                        }
-                        link_old_bytes.push((prev_cnid, prev_old));
-                    } else if next_cnid != 0 {
-                        // Head removed: the inode's firstLinkID -> new head.
-                        inode_mut.folder_count = next_cnid;
-                    }
-
-                    if next_cnid != 0 {
-                        let next_key =
-                            crate::catalog::key::CatalogKey::for_child(Cnid(next_cnid), &[]);
-                        let next_old =
-                            self.catalog_record_bytes(&next_key)?
-                                .ok_or(Error::NotFound {
-                                    what: "next hard link record",
-                                })?;
-                        let mut next_record = self.read_folder_record(next_cnid)?;
-                        next_record.bsd_info.owner_id = prev_cnid;
-                        if let Err(e) =
-                            self.replace_catalog_body(next_cnid, &next_record.to_bytes())
-                        {
-                            // Restore prev (already in link_old_bytes if modified)
-                            // and any links already patched. The journal
-                            // transaction will undo the inode downgrade on
-                            // abandon.
-                            for (_, bytes) in link_old_bytes.drain(..) {
-                                let _ = self.insert_catalog_record(&bytes);
-                            }
-                            return Err(e);
-                        }
-                        link_old_bytes.push((next_cnid, next_old));
-                    }
-
-                    let now = crate::timestamp::now_hfs(self.header.has_expanded_times()).map_err(
-                        |e| Error::Io {
-                            message: e.to_string(),
-                        },
-                    )?;
-                    inode_mut.content_mod_date = now;
-                    inode_mut.attribute_mod_date = now;
-                    if let Err(e) = self.replace_catalog_body(inode_cnid, &inode_mut.to_bytes()) {
-                        for (cnid, bytes) in link_old_bytes.drain(..) {
-                            if let Some(body) = Self::record_body_slice(&bytes) {
-                                let _ = self.replace_catalog_body(cnid, body);
-                            } else {
-                                let _ = self.insert_catalog_record(&bytes);
-                            }
-                        }
-                        return Err(e);
-                    }
-                }
-            } else {
+            {
                 let private_folder = self.ensure_file_hardlinks_folder()?;
                 let inode_key = {
                     use crate::catalog::key::CatalogKey;
@@ -2546,13 +2420,7 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
 
         let mut undo_inode = |this: &mut Self| {
             if let Some((ref rec_bytes, ref thread_bytes)) = inode_old_bytes {
-                if is_dir_link {
-                    // The inode was replaced in place, not removed: restore it
-                    // by overwriting the modified record with the old bytes.
-                    if let Some(cnid) = link_ref {
-                        let _ = this.replace_catalog_body(cnid, rec_bytes);
-                    }
-                } else {
+                {
                     if inode_deleted {
                         // The inode and thread were removed: re-insert.
                         let _ = this.insert_catalog_record(rec_bytes);
@@ -2858,7 +2726,8 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
                 "hard links to device nodes: the device number and link count share a field",
             ));
         }
-        if self.read_file_record(target)?.is_hard_link() {
+        let record = self.read_file_record(target)?;
+        if record.is_hard_link() || record.is_dir_link() {
             return Err(Error::invalid(
                 "link",
                 format!("CNID {target} is itself a link; link to the indirect node"),
@@ -3006,239 +2875,8 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         Ok(cnid)
     }
 
-    /// Create a directory hard link to `target` named `name` inside `parent`.
-    ///
-    /// Directory hard links differ from file hard links in four respects:
-    /// the original directory is *not* relocated to the private hardlinks
-    /// folder (it stays in place as the indirect node), the link chain is
-    /// threaded by `bsd_info.owner_id` (prev) / `bsd_info.group_id` (next)
-    /// on `FolderRecord` copies rather than `FileRecord`, the link count lives
-    /// in `bsd_info.special` and the head of chain in `folder_count`
-    /// (`hl_firstLinkID`, offset 84) on the indirect node, and directory link
-    /// records carry a folder thread (`kHFSPlusFolderThreadRecordType`) rather
-    /// than a file thread.
-    fn create_dir_hard_link_inner(
-        &mut self,
-        parent: u32,
-        name: &[u16],
-        target: u32,
-    ) -> Result<u32> {
-        use crate::catalog::key::CatalogKey;
-        use crate::catalog::record::{
-            FolderRecord, K_HFS_HAS_LINK_CHAIN_MASK, K_HFS_PLUS_FOLDER_THREAD_RECORD,
-            K_HFS_THREAD_EXISTS_MASK, S_IFDIR, THREAD_RECORD_NAME_LEN_OFFSET,
-        };
-
-        let parent_cnid = Cnid(parent);
-        self.read_folder_record(parent)?;
-        let original = self.read_folder_record(target)?;
-
-        // Refuse to link a link: a link record carries the chain flag but
-        // has `folder_count == 0` (no firstLinkID), whereas the indirect node
-        // carries the flag *and* a non-zero firstLinkID. Linking to a link
-        // would create a second-level indirection nothing supports.
-        if original.is_hard_link() && original.folder_count == 0 {
-            return Err(Error::invalid(
-                "link",
-                format!("CNID {target} is itself a hard link; link to the indirect node"),
-            ));
-        }
-
-        // The indirect node may carry the chain flag (set on its first link).
-        // `folder_count` (firstLinkID) distinguishes "inode already has a
-        // chain" from "this is a link copy" -- a link copy carries prev/next
-        // in `bsd_info` but leaves `folder_count` zero.
-        let chain_exists = original.is_hard_link() && original.folder_count != 0;
-
-        let link_cnid = self.header.next_catalog_id;
-        if link_cnid <= ROOT_FOLDER_ID.0 {
-            return Err(Error::invalid(
-                "volume_header.nextCatalogID",
-                format!("{link_cnid} is at or below the reserved CNID range"),
-            ));
-        }
-        let now =
-            crate::timestamp::now_hfs(self.header.has_expanded_times()).map_err(|e| Error::Io {
-                message: e.to_string(),
-            })?;
-
-        // Thread record body for the link: parentID + name of the *link*.
-        let thread_body = |p: u32, n: &[u16]| -> Vec<u8> {
-            let mut v = vec![0u8; THREAD_RECORD_NAME_LEN_OFFSET + 2 + n.len() * 2];
-            v[0..2].copy_from_slice(&K_HFS_PLUS_FOLDER_THREAD_RECORD.to_be_bytes());
-            v[4..8].copy_from_slice(&p.to_be_bytes());
-            v[THREAD_RECORD_NAME_LEN_OFFSET..THREAD_RECORD_NAME_LEN_OFFSET + 2]
-                .copy_from_slice(&(n.len() as u16).to_be_bytes());
-            for (i, unit) in n.iter().enumerate() {
-                let at = THREAD_RECORD_NAME_LEN_OFFSET + 2 + i * 2;
-                v[at..at + 2].copy_from_slice(&unit.to_be_bytes());
-            }
-            v
-        };
-
-        // Walk the existing chain to find the tail (if any).
-        let chain_tail: Option<u32> = if chain_exists {
-            let mut current = original.folder_count;
-            loop {
-                let link_rec = self.read_folder_record(current)?;
-                match link_rec.bsd_info.group_id {
-                    0 => break Some(current),
-                    next => current = next,
-                }
-            }
-        } else {
-            None
-        };
-
-        let link_key = CatalogKey::for_child(parent_cnid, name);
-
-        // ---- Build the indirect node update (original directory, in place) ----
-        let old_indnode = original;
-        let mut indnode = old_indnode;
-        indnode.flags |= K_HFS_HAS_LINK_CHAIN_MASK;
-        let new_count = if chain_exists {
-            indnode.link_count() + 1
-        } else {
-            1
-        };
-        indnode.bsd_info.special = new_count;
-        if !chain_exists {
-            indnode.folder_count = link_cnid; // hl_firstLinkID = head
-        }
-        indnode.attribute_mod_date = now;
-
-        // ---- Build the link record ----
-        let mut link = FolderRecord {
-            folder_id: Cnid(link_cnid),
-            create_date: now,
-            content_mod_date: now,
-            attribute_mod_date: now,
-            access_date: now,
-            backup_date: now,
-            flags: K_HFS_HAS_LINK_CHAIN_MASK | K_HFS_THREAD_EXISTS_MASK,
-            text_encoding: K_TEXT_ENCODING_MAC_UNICODE,
-            bsd_info: crate::catalog::record::BsdInfo {
-                file_mode: S_IFDIR | 0o755,
-                ..old_indnode.bsd_info
-            },
-            ..FolderRecord::EMPTY
-        };
-        link.bsd_info.special = target; // hl_linkReference
-        link.bsd_info.owner_id = chain_tail.unwrap_or(0); // hl_prevLinkID
-        link.bsd_info.group_id = 0; // hl_nextLinkID (new tail)
-
-        let mut link_record = link_key.to_record();
-        link_record.extend_from_slice(&link.to_bytes());
-
-        let link_thread_key = CatalogKey::for_child(Cnid(link_cnid), &[]);
-        let mut link_thread = link_thread_key.to_record();
-        link_thread.extend_from_slice(&thread_body(parent, name));
-
-        // Save old bytes for rollback.
-        let old_tail_bytes: Option<Vec<u8>> = chain_tail.and_then(|tail_cnid| {
-            let tail_key = CatalogKey::for_child(Cnid(tail_cnid), &[]);
-            self.catalog_record_bytes(&tail_key).ok().flatten()
-        });
-
-        // ---- Write nextCatalogID ----
-        self.header.next_catalog_id = link_cnid + 1;
-        self.write_header_u32(64, self.header.next_catalog_id)?;
-
-        // ---- Apply changes ----
-        // 1. Update tail's nextLinkID (subsequent links only).
-        if chain_exists {
-            let tail_cnid = chain_tail.expect("chain_tail is Some when chain_exists");
-            let mut tail = self.read_folder_record(tail_cnid)?;
-            tail.bsd_info.group_id = link_cnid;
-            if let Err(e) = self.replace_catalog_body(tail_cnid, &tail.to_bytes()) {
-                if let Some(ref bytes) = old_tail_bytes {
-                    if let Some(body_slice) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(tail_cnid, body_slice);
-                    }
-                }
-                return Err(e);
-            }
-        }
-
-        // 2. Update the indirect node in place.
-        if let Err(e) = self.replace_catalog_body(target, &indnode.to_bytes()) {
-            if chain_exists {
-                if let Some(ref bytes) = old_tail_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                    }
-                }
-            }
-            return Err(e);
-        }
-
-        // 3. Insert the link's thread.
-        if let Err(e) = self.insert_catalog_record(&link_thread) {
-            if chain_exists {
-                if let Some(ref bytes) = old_tail_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                    }
-                }
-            }
-            let _ = self.replace_catalog_body(target, &old_indnode.to_bytes());
-            return Err(e);
-        }
-
-        // 4. Insert the link's record.
-        if let Err(e) = self.insert_catalog_record(&link_record) {
-            let _ = self.remove_catalog_record(&link_thread_key);
-            if chain_exists {
-                if let Some(ref bytes) = old_tail_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                    }
-                }
-            }
-            let _ = self.replace_catalog_body(target, &old_indnode.to_bytes());
-            return Err(e);
-        }
-
-        // 5. Bump parent's valence.
-        if let Err(e) = self.change_folder_valence(parent, 1) {
-            let _ = self.remove_catalog_record(&link_key);
-            let _ = self.remove_catalog_record(&link_thread_key);
-            if chain_exists {
-                if let Some(ref bytes) = old_tail_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                    }
-                }
-            }
-            let _ = self.replace_catalog_body(target, &old_indnode.to_bytes());
-            return Err(e);
-        }
-
-        // 6. Bump folderCount in the volume header.
-        let fc = self.header.folder_count + 1;
-        if let Err(e) = self.write_header_u32(36, fc) {
-            let _ = self.change_folder_valence(parent, -1);
-            let _ = self.remove_catalog_record(&link_key);
-            let _ = self.remove_catalog_record(&link_thread_key);
-            if chain_exists {
-                if let Some(ref bytes) = old_tail_bytes {
-                    if let Some(body) = Self::record_body_slice(bytes) {
-                        let _ = self.replace_catalog_body(chain_tail.unwrap(), body);
-                    }
-                }
-            }
-            let _ = self.replace_catalog_body(target, &old_indnode.to_bytes());
-            return Err(e);
-        }
-        self.header.folder_count = fc;
-
-        Ok(link_cnid)
-    }
-
     /// Find the (parent ID, name) of the folder or file named `cnid` by reading
-    /// its thread record. Used by [`Self::remove_inner`] to locate an inode's
-    /// original position when deleting a directory hard link whose last link
-    /// is being released.
+    /// its thread record.
     fn inode_location(&self, cnid: u32) -> Result<(u32, Vec<u16>)> {
         use crate::catalog::key::CatalogKey;
         let key = CatalogKey::for_child(Cnid(cnid), &[]);
@@ -3554,6 +3192,19 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
         // Refused before anything is written, because a rename that has already
         // inserted the new record and then discovers the cycle has left the volume
         // with two records for one object.
+        // To a user a directory link is a directory too, and what it leads to
+        // must not come to contain itself.
+        let dir_link_target = match &object {
+            CatalogRecord::File(f) if f.is_dir_link() => Some(f.bsd_info.special),
+            _ => None,
+        };
+        let holds_links = dir_link_target.is_some()
+            || matches!(&object, CatalogRecord::Folder(f)
+                if f.flags & crate::catalog::record::K_HFS_HAS_CHILD_LINK_MASK != 0);
+        let is_directory = is_folder || dir_link_target.is_some();
+        if holds_links && from_parent != to_parent {
+            self.check_link_ancestry(to_parent, dir_link_target.unwrap_or(cnid))?;
+        }
         if is_folder && from_parent != to_parent {
             if cnid == ROOT_FOLDER_ID.0 {
                 return Err(Error::invalid("rename", "the root folder cannot be moved"));
@@ -3687,6 +3338,13 @@ impl<'d, D: BlockDeviceMut + Sync + ?Sized> WritableVolume<'d, D> {
                 let _ = self.insert_catalog_record(&old_thread);
                 let _ = self.insert_catalog_record(&old_record);
                 return Err(e);
+            }
+            if is_directory {
+                self.adjust_subfolder_count(from_parent, -1)?;
+                self.adjust_subfolder_count(to_parent, 1)?;
+            }
+            if holds_links {
+                self.set_child_link_bit(to_parent)?;
             }
         }
         Ok(cnid)
@@ -6694,6 +6352,12 @@ pub const UF_COMPRESSED: u8 = 0x0020;
 /// in the same edit that fixed an overflow in the literal. Nothing in the source
 /// would have shown it; decoding the bytes out of a generated image did.
 pub const K_HARD_LINK_FILE_TYPE: u32 = 0x686C_6E6B;
+
+/// `kHFSAliasType` -- `'fdrp'`, the Finder type of a directory hard link.
+pub const K_ALIAS_FILE_TYPE: u32 = 0x6664_7270;
+
+/// `kHFSAliasCreator` -- `'MACS'`.
+pub const K_ALIAS_CREATOR: u32 = 0x4D41_4353;
 
 /// `kHFSPlusCreator` -- `'hfs+'`, in a hard link's FinderInfo.
 pub const K_HFS_PLUS_CREATOR: u32 = 0x6866_732B;
